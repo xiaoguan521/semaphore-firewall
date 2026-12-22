@@ -194,7 +194,7 @@ jobs:
 
           # 场景 A：有备份（模拟二次下发失败未取消定时器）
           sudo cp "$FW_CFG" "$FW_BAK"
-          sudo systemd-run --on-active=3s --unit=fw-rollback --collect \
+          sudo systemd-run --on-active=3s --timer-property=AccuracySec=1s --unit=fw-rollback --collect \
             /bin/sh -c "if [ -f $FW_BAK ]; then cp $FW_BAK $FW_CFG && $NFT_BIN -f $FW_CFG; else $NFT_BIN delete table inet $FW_TABLE; rm -f $FW_CFG; fi"
           sudo sed -i 's/ci-good-marker/ci-bad-marker/g' "$FW_CFG"
           sudo "$NFT_BIN" -f "$FW_CFG"
@@ -209,7 +209,7 @@ jobs:
           sudo rm -f "$FW_BAK"
           sudo systemctl stop fw-rollback.timer fw-rollback.service 2>/dev/null || true
           sudo systemctl reset-failed fw-rollback.timer fw-rollback.service 2>/dev/null || true
-          sudo systemd-run --on-active=3s --unit=fw-rollback --collect \
+          sudo systemd-run --on-active=3s --timer-property=AccuracySec=1s --unit=fw-rollback --collect \
             /bin/sh -c "if [ -f $FW_BAK ]; then cp $FW_BAK $FW_CFG && $NFT_BIN -f $FW_CFG; else $NFT_BIN delete table inet $FW_TABLE; rm -f $FW_CFG; fi"
           sleep 6
           if sudo nft list table inet fw_managed >/dev/null 2>&1; then

@@ -229,6 +229,7 @@
 - name: 武装定时回滚（验证失败自动恢复旧规则和旧配置）
   ansible.builtin.command: >-
     systemd-run --on-active={{ fw_rollback_seconds }}s
+    --timer-property=AccuracySec=1s
     --unit=fw-rollback --collect
     /bin/sh -c 'if [ -f {{ fw_backup_path }} ]; then
     cp {{ fw_backup_path }} {{ fw_config_path }} && {{ fw_nft_bin_cmd.stdout | trim }} -f {{ fw_config_path }};
