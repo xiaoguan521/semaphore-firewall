@@ -73,6 +73,7 @@
     state: present
     update_cache: false
   when:
+    - fw_nft_check.rc != 0
     - ansible_pkg_mgr == 'apt'
     - not (fw_check_only | default(false) | bool)
 
@@ -81,6 +82,7 @@
     name: nftables
     state: present
   when:
+    - fw_nft_check.rc != 0
     - ansible_pkg_mgr in ['dnf', 'yum']
     - not (fw_check_only | default(false) | bool)
 
