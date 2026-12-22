@@ -1,0 +1,809 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>防火墙集中管理控制台</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <!-- 登录页 -->
+  <div id="login-view" class="login-wrapper hidden">
+    <div class="login-card">
+      <div class="login-logo">🛡️</div>
+      <h1>防火墙集中管理控制台</h1>
+      <p class="subtitle">多环境隔离 · 变更审批 · 路径仿真 · RBAC 审计</p>
+      <form id="login-form">
+        <div class="form-group">
+          <label>账号</label>
+          <input type="text" id="login-user" value="admin" required autocomplete="username" />
+        </div>
+        <div class="form-group">
+          <label>密码</label>
+          <input type="password" id="login-pass" required autocomplete="current-password" placeholder="请输入管理员密码" />
+        </div>
+        <div id="login-err" class="error-text hidden"></div>
+        <button type="submit" class="btn btn-primary btn-block">登录控制台</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- 主界面 -->
+  <div id="app-view" class="app-layout hidden">
+    <aside class="sidebar">
+      <div class="brand">
+        <span class="brand-icon">🛡️</span>
+        <div>
+          <div class="brand-title">防火墙控制台</div>
+          <div class="brand-sub">企业版 · 兼容麒麟 V10</div>
+        </div>
+      </div>
+      <nav class="nav">
+        <button class="nav-item active" data-page="dash">📊 安全看板</button>
+        <button class="nav-item" data-page="hosts">🖥️ 服务器管理</button>
+        <button class="nav-item" data-page="topo">🗺️ 连通拓扑图</button>
+        <button class="nav-item" data-page="envs">🏢 环境与隔离域</button>
+        <button class="nav-item" data-page="policies">🔀 访问策略</button>
+        <button class="nav-item" data-page="changes">📋 变更审批与快照</button>
+        <button class="nav-item" data-page="zones">🌐 外部地址簿</button>
+        <button class="nav-item" data-page="block">🚫 应急封 IP</button>
+        <button class="nav-item" data-page="tasks">📜 任务日志与定时</button>
+        <button class="nav-item" data-page="audit">👥 权限与审计</button>
+      </nav>
+      <div class="sidebar-footer">
+        <div>
+          <div class="user-badge">👤 <span id="current-user">admin</span></div>
+          <div class="role-sub" id="current-role">admin</div>
+        </div>
+        <button id="logout-btn" class="btn btn-ghost btn-sm">退出</button>
+      </div>
+    </aside>
+
+    <main class="main-content">
+      <!-- 页面 0：安全看板 -->
+      <section id="page-dash" class="page">
+        <div class="page-header">
+          <div>
+            <h2>安全态势看板</h2>
+            <p class="page-desc">实时掌握主机健康/漂移、策略冲突与僵尸规则、近 24 小时 Top 拦截日志与待审批变更</p>
+          </div>
+          <div class="header-actions">
+            <button class="btn btn-default" onclick="seedDemoData()">🧪 生成演示拦截/命中数据</button>
+            <button class="btn btn-primary" onclick="loadAll()">🔄 刷新看板</button>
+          </div>
+        </div>
+
+        <div id="dash-kpis" class="kpi-grid"></div>
+
+        <div class="dash-grid-2">
+          <div class="card">
+            <h3 class="card-title">🚫 近 24 小时 Top 拦截源 IP</h3>
+            <div id="dash-top-ips"></div>
+          </div>
+          <div class="card">
+            <h3 class="card-title">🎯 近 24 小时 Top 被扫目标端口</h3>
+            <div id="dash-top-ports"></div>
+          </div>
+        </div>
+
+        <div class="dash-grid-2">
+          <div class="card">
+            <h3 class="card-title">🏢 各环境健康与漂移状态</h3>
+            <div id="dash-env-health"></div>
+          </div>
+          <div class="card">
+            <h3 class="card-title">⚠️ 异常主机（漂移 / 失联）</h3>
+            <div id="dash-drift-list"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head-row">
+            <h3 class="card-title" style="margin:0;">🔔 告警通知（企业微信 / 钉钉 / 通用 Webhook）</h3>
+          </div>
+          <div class="settings-row">
+            <label class="switch"><input type="checkbox" id="alert-enabled" /><span>启用失败/漂移告警推送</span></label>
+            <input type="text" id="alert-webhook" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." style="flex:1; min-width:260px;" />
+            <button class="btn btn-default btn-sm" onclick="testAlert()">发送测试告警</button>
+            <button class="btn btn-primary btn-sm" onclick="saveAlertSettings()">保存</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 页面 1：服务器管理 -->
+      <section id="page-hosts" class="page hidden">
+        <div class="page-header">
+          <div>
+            <h2>服务器管理</h2>
+            <p class="page-desc">支持 CSV 批量导入导出；显示每台主机的在线/漂移健康状态与最终生效规则</p>
+          </div>
+          <div class="header-actions">
+            <button class="btn btn-default" onclick="runScopedTask('probe_topo')">📡 自探测互通关系</button>
+            <button class="btn btn-default" onclick="openDiscoveredModal()">✨ 待确认连接 (<span id="disc-count">0</span>)</button>
+            <button class="btn btn-default" onclick="openImportModal()">📥 批量导入</button>
+            <button class="btn btn-default" onclick="exportHosts()">📤 导出 CSV</button>
+            <button class="btn btn-primary" onclick="openHostModal()">+ 添加服务器</button>
+          </div>
+        </div>
+
+        <div class="toolbar">
+          <div class="env-filters" id="host-env-filters"></div>
+          <div class="header-actions">
+            <button class="btn btn-default btn-sm" onclick="runScopedTask('discover')">🔍 摸底当前范围</button>
+            <button class="btn btn-default btn-sm" onclick="runScopedTask('check')">📋 检查(diff)</button>
+            <button class="btn btn-danger btn-sm" onclick="confirmApply(currentHostTarget())">🚀 安全下发</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>主机名</th>
+                <th>所属环境</th>
+                <th>IP : 端口</th>
+                <th>健康状态</th>
+                <th>业务标签</th>
+                <th>系统 / nft 信息</th>
+                <th style="width: 340px;">操作</th>
+              </tr>
+            </thead>
+            <tbody id="hosts-tbody"></tbody>
+          </table>
+          <div id="hosts-empty" class="empty-state hidden">暂无服务器，请点击右上角添加或批量导入。</div>
+        </div>
+      </section>
+
+      <!-- 页面 2：连通拓扑图（含聚合 + 路径仿真） -->
+      <section id="page-topo" class="page hidden">
+        <div class="page-header">
+          <div>
+            <h2>服务器连通拓扑图</h2>
+            <p class="page-desc">支持单机/业务层聚合视图、拖动排版、点击连线查规则，以及两点路径仿真（通/阻断原因定位）</p>
+          </div>
+          <div class="header-actions">
+            <div class="segmented">
+              <button class="seg-btn active" id="topo-mode-host" onclick="setTopoMode('host')">单机明细</button>
+              <button class="seg-btn" id="topo-mode-tier" onclick="setTopoMode('tier')">按业务层聚合</button>
+            </div>
+            <label class="switch" style="font-size:13px;">
+              <input type="checkbox" id="topo-show-ext" checked onchange="renderTopology()" />
+              <span>公网入口</span>
+            </label>
+            <label class="switch" id="topo-cross-wrap" style="font-size:13px;">
+              <input type="checkbox" id="topo-show-cross" checked onchange="renderTopology()" />
+              <span>跨环境连线</span>
+            </label>
+            <label class="switch" style="font-size:13px;">
+              <input type="checkbox" id="topo-show-labels" onchange="renderTopology()" />
+              <span>常显端口</span>
+            </label>
+            <button class="btn btn-default btn-sm" onclick="autoLayoutTopo()">✨ 自动整理</button>
+            <button class="btn btn-default btn-sm" onclick="zoomTopo(-0.15)">－</button>
+            <button class="btn btn-default btn-sm" onclick="zoomTopo(0)">重置</button>
+            <button class="btn btn-default btn-sm" onclick="zoomTopo(0.15)">＋</button>
+            <button class="btn btn-primary btn-sm" onclick="exportTopoSvg()">📥 导出 SVG</button>
+          </div>
+        </div>
+
+        <!-- 两点路径仿真条 (Packet Tracer) + 节点搜索定位 -->
+        <div class="card trace-bar">
+          <strong style="white-space:nowrap;">🔎 路径仿真：</strong>
+          <input type="text" id="trace-src" list="host-ip-list" placeholder="源主机或IP（如 prod-web-01）" />
+          <span class="muted">──▶</span>
+          <input type="text" id="trace-dst" list="host-ip-list" placeholder="目标主机或IP（如 prod-db-01）" />
+          <select id="trace-proto" style="width:82px;">
+            <option value="tcp">TCP</option>
+            <option value="udp">UDP</option>
+          </select>
+          <input type="number" id="trace-port" value="3306" min="1" max="65535" style="width:82px;" />
+          <button class="btn btn-primary btn-sm" onclick="runPacketTrace()">仿真排查</button>
+          <button class="btn btn-default btn-sm" onclick="clearPacketTrace()">清除</button>
+          <span style="margin-left:auto; display:inline-flex; gap:6px; align-items:center;">
+            <input type="text" id="topo-search" list="host-ip-list" placeholder="定位主机/IP..." style="width:155px;" />
+            <button class="btn btn-default btn-sm" onclick="searchTopoNode()">定位</button>
+          </span>
+          <datalist id="host-ip-list"></datalist>
+        </div>
+        <div id="trace-result" class="alert hidden"></div>
+
+        <div class="toolbar">
+          <div class="env-filters" id="topo-tabs"></div>
+          <div class="topo-legend">
+            <span class="legend-item"><span class="legend-line line-oneway"></span> 单向放行</span>
+            <span class="legend-item"><span class="legend-line line-bi"></span> 双向互访</span>
+            <span class="legend-item"><span class="legend-line line-cross"></span> 跨环境放行</span>
+            <span class="legend-item"><span class="legend-line line-ext"></span> 外部入口</span>
+          </div>
+        </div>
+
+        <div class="card topo-card">
+          <div id="topo-canvas-wrap" class="topo-canvas-wrap"></div>
+          <div class="topo-hint">
+            <span>💡 <strong>拖动节点</strong>调整位置（自动记住）；<strong>点击连线</strong>直达对应生效规则；<strong>聚合模式</strong>可一键收起 50+ 节点为业务层视图。</span>
+            <span id="topo-stats"></span>
+          </div>
+          <div id="topo-empty" class="empty-state hidden">暂无服务器，请先添加或批量导入。</div>
+        </div>
+
+        <div id="topo-detail" class="card hidden">
+          <div class="card-head-row" style="margin-bottom:8px;">
+            <h3 id="topo-detail-title" class="card-title" style="margin:0;">节点连通详情</h3>
+            <button class="btn btn-default btn-xs" onclick="clearTopoSelection()">取消选中</button>
+          </div>
+          <div id="topo-detail-body" class="topo-detail-grid"></div>
+        </div>
+      </section>
+
+      <!-- 页面 3：环境与隔离域 -->
+      <section id="page-envs" class="page hidden">
+        <div class="page-header">
+          <div>
+            <h2>环境与安全隔离域</h2>
+            <p class="page-desc">不同环境之间默认严格隔离（DROP），支持按环境控制同域内是否默认互通</p>
+          </div>
+          <div class="header-actions">
+            <button class="btn btn-primary" onclick="openEnvModal()">+ 新增环境</button>
+          </div>
+        </div>
+        <div id="envs-grid" class="zones-grid"></div>
+      </section>
+
+      <!-- 页面 4：访问策略（优先级 / 显式 DENY / 冲突检测 / 命中计数） -->
+      <section id="page-policies" class="page hidden">
+        <div class="page-header">
+          <div>
+            <h2>访问策略（首条匹配 · 优先级编排）</h2>
+            <p class="page-desc">支持显式 DENY/ALLOW、上下调整优先级顺序、自动冲突/冗余/孤儿/僵尸规则检测与 nft 命中计数</p>
+          </div>
+          <div class="header-actions">
+            <button class="btn btn-default" onclick="analyzeAndShow()">🧪 冲突与冗余检测</button>
+            <button class="btn btn-default" onclick="runTask('audit', 'all')">📈 采集命中计数</button>
+            <button class="btn btn-default" onclick="runTask('check', 'all')">📋 预览 Diff</button>
+            <button class="btn btn-primary" onclick="openPolicyModal()">+ 新增策略</button>
+          </div>
+        </div>
+
+        <!-- 策略分析告警栏 -->
+        <div id="policy-analysis-bar" class="analysis-bar hidden"></div>
+
+        <!-- 环境隔离矩阵 -->
+        <div class="card">
+          <h3 class="card-title">环境间隔离矩阵（行 = 源环境，列 = 目标环境）</h3>
+          <div id="matrix-wrap" class="matrix-wrap"></div>
+        </div>
+
+        <div class="quick-templates">
+          <span class="muted">常用场景一键填入：</span>
+          <button class="chip" onclick="openPolicyTemplate('harbor')">🐳 全环境单向拉取 Harbor</button>
+          <button class="chip" onclick="openPolicyTemplate('jenkins')">🔧 Jenkins 单向发布</button>
+          <button class="chip" onclick="openPolicyTemplate('same_env_db')">🗄️ 同环境连数据库</button>
+          <button class="chip" onclick="openPolicyTemplate('deny_ip')">⛔ 显式拒绝异常源</button>
+        </div>
+
+        <div class="card">
+          <table class="table">
+            <thead>
+              <tr>
+                <th style="width:92px;">优先级</th>
+                <th>启停</th>
+                <th>动作</th>
+                <th>策略名称</th>
+                <th>访问方向与对象（源 → 目标）</th>
+                <th>协议 / 端口</th>
+                <th>命中计数</th>
+                <th style="width: 140px;">操作</th>
+              </tr>
+            </thead>
+            <tbody id="policies-tbody"></tbody>
+          </table>
+          <div id="policies-empty" class="empty-state hidden">暂无策略。</div>
+        </div>
+      </section>
+
+      <!-- 页面 5：变更审批与历史快照 -->
+      <section id="page-changes" class="page hidden">
+        <div class="page-header">
+          <div>
+            <h2>变更审批流与版本快照</h2>
+            <p class="page-desc">遵循「草稿修改 → 提交变更单 → 管理员审批 → 自动拍快照并下发」风控流程，支持版本 Diff 与一键回滚</p>
+          </div>
+          <div class="header-actions">
+            <button class="btn btn-default" onclick="createManualSnapshot()">📸 手动拍快照</button>
+            <button class="btn btn-primary" onclick="openChangeModal()">📝 提交变更申请</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="settings-row">
+            <strong>🔐 审批与安全门禁策略</strong>
+            <div class="settings-controls">
+              <label class="switch"><input type="checkbox" id="sec-req-approval" /><span>生产环境必须审批后下发</span></label>
+              <label class="switch"><input type="checkbox" id="sec-forbid-self" /><span>禁止自提自批</span></label>
+              <label class="switch"><input type="checkbox" id="sec-host-key" /><span>开启 SSH 指纹校验</span></label>
+              <button class="btn btn-primary btn-sm" onclick="saveSecuritySettings()">保存门禁</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3 class="card-title">变更审批单</h3>
+          <table class="table">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>变更标题</th>
+                <th>目标范围</th>
+                <th>变更摘要</th>
+                <th>申请人</th>
+                <th>状态</th>
+                <th>审批人</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="changes-tbody"></tbody>
+          </table>
+          <div id="changes-empty" class="empty-state hidden">暂无变更审批单，修改策略后可点击右上角「提交变更申请」。</div>
+        </div>
+
+        <div class="card">
+          <h3 class="card-title">历史配置快照与版本对比</h3>
+          <table class="table">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>快照标签</th>
+                <th>策略数</th>
+                <th>创建人</th>
+                <th>创建时间</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="snaps-tbody"></tbody>
+          </table>
+          <div id="snaps-empty" class="empty-state hidden">暂无历史快照，每次下发或点击「手动拍快照」都会自动留档。</div>
+        </div>
+      </section>
+
+      <!-- 页面 6：外部地址簿 -->
+      <section id="page-zones" class="page hidden">
+        <div class="page-header">
+          <div>
+            <h2>外部地址簿（非纳管网段）</h2>
+            <p class="page-desc">维护办公网/跳板机（<code>mgmt_net</code>）、K8s Pod/Service 网段等外部网段</p>
+          </div>
+          <div class="header-actions">
+            <button class="btn btn-default" onclick="fillMyIp()">📍 检测本机公网 IP</button>
+            <button class="btn btn-primary" onclick="openZoneModal()">+ 新增外部网段</button>
+          </div>
+        </div>
+        <div class="alert alert-warn">
+          <strong>⚠️ 下发前必看：</strong><code>mgmt_net</code> 必须包含当前控制台/跳板机出口 IP，否则下发后 SSH 会失联并触发 180 秒自动回滚。
+        </div>
+        <div id="zones-grid" class="zones-grid"></div>
+      </section>
+
+      <!-- 页面 7：应急封 IP -->
+      <section id="page-block" class="page hidden">
+        <div class="page-header">
+          <div>
+            <h2>应急封禁 IP</h2>
+            <p class="page-desc">即时加入 nftables 黑名单集合，到期自动解封</p>
+          </div>
+        </div>
+        <div class="card">
+          <form id="block-form">
+            <div class="form-row">
+              <div class="form-group">
+                <label>封禁 IP</label>
+                <input type="text" id="block-ip" placeholder="1.2.3.4" required />
+              </div>
+              <div class="form-group">
+                <label>封禁时长（小时，1–720）</label>
+                <input type="number" id="block-hours" value="24" min="1" max="720" required />
+                <div class="chips">
+                  <button type="button" class="chip" onclick="setBlockHours(1)">1小时</button>
+                  <button type="button" class="chip" onclick="setBlockHours(24)">24小时</button>
+                  <button type="button" class="chip" onclick="setBlockHours(168)">7天</button>
+                </div>
+              </div>
+              <div class="form-group">
+                <label>生效范围</label>
+                <select id="block-target"></select>
+              </div>
+              <div class="form-group">
+                <label>原因</label>
+                <input type="text" id="block-reason" placeholder="SSH 爆破" />
+              </div>
+            </div>
+            <button type="submit" class="btn btn-danger">🚫 立即封禁</button>
+          </form>
+        </div>
+        <div class="card">
+          <table class="table">
+            <thead>
+              <tr><th>封禁 IP</th><th>时长</th><th>生效范围</th><th>原因</th><th>预计解封</th><th>状态</th><th>日志</th></tr>
+            </thead>
+            <tbody id="block-tbody"></tbody>
+          </table>
+          <div id="block-empty" class="empty-state hidden">暂无封禁记录。</div>
+        </div>
+      </section>
+
+      <!-- 页面 8：任务日志与定时纠偏 -->
+      <section id="page-tasks" class="page hidden">
+        <div class="page-header">
+          <div>
+            <h2>任务日志与定时纠偏</h2>
+            <p class="page-desc">实时查看 Ansible 执行日志，配置每日自动纠偏重载</p>
+          </div>
+          <div class="header-actions">
+            <button class="btn btn-default" onclick="runTask('audit', 'all')">🔎 全量审计</button>
+            <button class="btn btn-default" onclick="runTask('reconcile', 'all')">🔄 立即纠偏重载</button>
+          </div>
+        </div>
+        <div class="card">
+          <div class="settings-row" style="margin-bottom:12px;">
+            <div>
+              <strong>每日定时纠偏</strong>
+              <div class="muted">按设定时间强制重载规则表（清除人工误改的规则）</div>
+            </div>
+            <div class="settings-controls">
+              <label class="switch"><input type="checkbox" id="sched-enabled" /><span>启用</span></label>
+              <span>每天</span>
+              <input type="number" id="sched-hour" min="0" max="23" value="3" class="num-sm" />
+              <span>:</span>
+              <input type="number" id="sched-minute" min="0" max="59" value="0" class="num-sm" />
+              <span>｜ 回滚超时(秒)</span>
+              <input type="number" id="set-rollback" min="30" max="600" value="180" class="num-sm" />
+              <button class="btn btn-primary btn-sm" onclick="saveSettings()">保存设置</button>
+            </div>
+          </div>
+          <div class="settings-row" style="padding-top:12px; border-top:1px solid var(--border);">
+            <div>
+              <strong>定时自动采集拦截日志（只读审计）</strong>
+              <div class="muted">后台定时从各服务器拉取 <code>fw_managed drop:</code> 日志、命中计数与漂移状态（自动去重入库）</div>
+            </div>
+            <div class="settings-controls">
+              <label class="switch"><input type="checkbox" id="audit-int-enabled" /><span>启用</span></label>
+              <span>每</span>
+              <input type="number" id="audit-int-min" min="5" max="1440" value="15" class="num-sm" />
+              <span>分钟执行一次</span>
+            </div>
+          </div>
+        </div>
+        <div class="card">
+          <table class="table">
+            <thead>
+              <tr><th>#</th><th>任务类型</th><th>目标范围</th><th>触发人</th><th>状态</th><th>开始时间</th><th>耗时</th><th>操作</th></tr>
+            </thead>
+            <tbody id="tasks-tbody"></tbody>
+          </table>
+          <div id="tasks-empty" class="empty-state hidden">暂无任务执行记录。</div>
+        </div>
+      </section>
+
+      <!-- 页面 9：RBAC 权限与操作审计 -->
+      <section id="page-audit" class="page hidden">
+        <div class="page-header">
+          <div>
+            <h2>RBAC 权限管理与操作审计日志</h2>
+            <p class="page-desc">支持多账号分级权限（admin / operator / auditor / viewer）与全量变更审计留痕（等保合规）</p>
+          </div>
+          <div class="header-actions">
+            <button class="btn btn-primary" onclick="openUserModal()">+ 新建账号</button>
+          </div>
+        </div>
+
+        <div class="alert alert-info">
+          <strong>🔐 角色说明：</strong>
+          <code>admin</code>（全权限 + 审批 + 回滚 + 账号管理）｜
+          <code>operator</code>（编辑主机/策略草稿、提交变更、运行检查/摸底）｜
+          <code>auditor</code>（只读 + 查看完整操作审计日志）｜
+          <code>viewer</code>（仅查看拓扑与规则）。生产部署建议在前面挂载 HTTPS 反向代理（Caddy/Nginx）。
+        </div>
+
+        <div class="card">
+          <h3 class="card-title">系统账号列表</h3>
+          <table class="table">
+            <thead>
+              <tr><th>用户名</th><th>显示名</th><th>角色</th><th>状态</th><th>创建时间</th><th>操作</th></tr>
+            </thead>
+            <tbody id="users-tbody"></tbody>
+          </table>
+          <div id="users-empty" class="empty-state hidden">当前角色无权查看账号列表。</div>
+        </div>
+
+        <div class="card">
+          <h3 class="card-title">操作审计日志（最近 100 条）</h3>
+          <table class="table">
+            <thead>
+              <tr><th>时间</th><th>操作人</th><th>角色</th><th>动作</th><th>资源</th><th>详情</th></tr>
+            </thead>
+            <tbody id="audit-tbody"></tbody>
+          </table>
+          <div id="audit-empty" class="empty-state hidden">暂无审计日志或当前角色无权查看。</div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 弹窗：新增/编辑服务器 -->
+  <div id="host-modal" class="modal hidden">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3 id="host-modal-title">添加服务器</h3>
+        <button class="close-btn" onclick="closeModal('host-modal')">×</button>
+      </div>
+      <form id="host-form">
+        <input type="hidden" id="host-id" />
+        <div class="form-grid-2">
+          <div class="form-group"><label>主机名称</label><input type="text" id="host-name" required /></div>
+          <div class="form-group"><label>IP 地址</label><input type="text" id="host-ip" required /></div>
+          <div class="form-group"><label>所属环境</label><select id="host-env"></select></div>
+          <div class="form-group"><label>业务标签（逗号分隔）</label><input type="text" id="host-tags" placeholder="web, nginx" /></div>
+          <div class="form-group"><label>SSH 用户名</label><input type="text" id="host-user" value="root" required /></div>
+          <div class="form-group"><label>SSH 端口</label><input type="number" id="host-port" value="22" required /></div>
+        </div>
+        <div class="form-group">
+          <label>认证方式</label>
+          <select id="host-auth-type" onchange="toggleAuthInput()">
+            <option value="password">账号密码</option>
+            <option value="ssh_key">SSH 私钥</option>
+          </select>
+        </div>
+        <div class="form-group" id="auth-password-box"><label>SSH 密码 <span id="secret-hint" class="muted"></span></label><input type="password" id="host-password" /></div>
+        <div class="form-group hidden" id="auth-key-box"><label>SSH 私钥 <span id="key-hint" class="muted"></span></label><textarea id="host-key" rows="4"></textarea></div>
+        <div class="form-group"><label>备注</label><input type="text" id="host-notes" /></div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-default" onclick="closeModal('host-modal')">取消</button>
+          <button type="submit" class="btn btn-primary">保存</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 弹窗：批量导入 CSV -->
+  <div id="import-modal" class="modal hidden">
+    <div class="modal-dialog modal-lg">
+      <div class="modal-header"><h3>📥 批量导入服务器（CSV）</h3><button class="close-btn" onclick="closeModal('import-modal')">×</button></div>
+      <div class="alert alert-info" style="margin-bottom:12px;">
+        列顺序：<code>主机名,IP地址,SSH端口,用户名,认证方式,密码或私钥,所属环境,业务标签(分号分隔),备注</code>
+        <div style="margin-top:6px;"><a href="/api/hosts/template" class="btn btn-default btn-xs" download="hosts-template.csv">⬇️ 下载 CSV 模板</a></div>
+      </div>
+      <div class="form-group"><label>上传 CSV 文件</label><input type="file" id="import-file" accept=".csv,.txt" onchange="readImportFile(this)" /></div>
+      <div class="form-group"><label>或粘贴 CSV 内容</label><textarea id="import-text" rows="7"></textarea></div>
+      <label class="switch"><input type="checkbox" id="import-overwrite" checked /><span>主机名已存在时覆盖更新</span></label>
+      <div id="import-result" class="alert alert-info hidden" style="margin-top:10px;"></div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-default" onclick="closeModal('import-modal')">关闭</button>
+        <button type="button" class="btn btn-primary" onclick="submitImport()">开始导入</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗：单机生效规则预览 -->
+  <div id="preview-modal" class="modal hidden">
+    <div class="modal-dialog modal-lg">
+      <div class="modal-header"><h3 id="preview-title">生效入站规则预览</h3><button class="close-btn" onclick="closeModal('preview-modal')">×</button></div>
+      <table class="table">
+        <thead><tr><th>优先级 / 规则</th><th>动作</th><th>协议 / 端口</th><th>允许/拒绝的源 IP</th></tr></thead>
+        <tbody id="preview-tbody"></tbody>
+      </table>
+      <div class="modal-footer"><button type="button" class="btn btn-default" onclick="closeModal('preview-modal')">关闭</button></div>
+    </div>
+  </div>
+
+  <!-- 弹窗：环境 -->
+  <div id="env-modal" class="modal hidden">
+    <div class="modal-dialog">
+      <div class="modal-header"><h3 id="env-modal-title">新增环境</h3><button class="close-btn" onclick="closeModal('env-modal')">×</button></div>
+      <form id="env-form">
+        <div class="form-grid-2">
+          <div class="form-group"><label>英文标识</label><input type="text" id="env-code" required /></div>
+          <div class="form-group"><label>中文名称</label><input type="text" id="env-name" required /></div>
+        </div>
+        <div class="form-group"><label>颜色</label><input type="color" id="env-color" value="#165dff" style="width:60px;height:36px;padding:2px;" /></div>
+        <div class="form-group"><label class="switch"><input type="checkbox" id="env-intra" /><span>允许该环境内默认互通</span></label></div>
+        <div class="form-group"><label>补充网段（可选，每行一个 CIDR）</label><textarea id="env-cidrs" rows="3"></textarea></div>
+        <div class="form-group"><label>说明</label><input type="text" id="env-desc" /></div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-default" onclick="closeModal('env-modal')">取消</button>
+          <button type="submit" class="btn btn-primary">保存</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 弹窗：访问策略 -->
+  <div id="policy-modal" class="modal hidden">
+    <div class="modal-dialog modal-lg">
+      <div class="modal-header"><h3 id="policy-modal-title">新增访问策略</h3><button class="close-btn" onclick="closeModal('policy-modal')">×</button></div>
+      <form id="policy-form">
+        <input type="hidden" id="policy-id" />
+        <div class="form-grid-3">
+          <div class="form-group"><label>策略名称</label><input type="text" id="policy-name" required /></div>
+          <div class="form-group">
+            <label>动作（首条匹配）</label>
+            <select id="policy-action">
+              <option value="allow">✅ 放行 (ALLOW)</option>
+              <option value="deny">⛔ 显式拒绝 (DENY)</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label>优先级（越小越靠前）</label>
+            <input type="number" id="policy-priority" min="1" max="9999" value="100" />
+          </div>
+        </div>
+        <div class="form-group">
+          <label>访问方向</label>
+          <select id="policy-direction">
+            <option value="oneway">➡️ 单向访问（仅源可主动连目标）</option>
+            <option value="bidirectional">⇄ 双向互访</option>
+          </select>
+        </div>
+        <div class="policy-box">
+          <div class="policy-col">
+            <div class="form-group">
+              <label>源类型</label>
+              <select id="policy-src-type" onchange="renderPolicyValueHint('src')">
+                <option value="env">环境</option><option value="host">指定主机</option><option value="tag">业务标签</option>
+                <option value="zone">外部地址簿</option><option value="any">任意来源 (any)</option>
+              </select>
+            </div>
+            <div class="form-group" id="policy-src-val-wrap">
+              <label>源对象</label><input type="text" id="policy-src-value" />
+              <div id="policy-src-chips" class="chips"></div>
+            </div>
+          </div>
+          <div class="policy-arrow">──▶</div>
+          <div class="policy-col">
+            <div class="form-group">
+              <label>目标类型</label>
+              <select id="policy-dst-type" onchange="renderPolicyValueHint('dst')">
+                <option value="env">环境</option><option value="host">指定主机</option><option value="tag">业务标签</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label>目标对象</label><input type="text" id="policy-dst-value" required />
+              <div id="policy-dst-chips" class="chips"></div>
+            </div>
+          </div>
+        </div>
+        <div class="form-grid-2">
+          <div class="form-group"><label>协议</label><select id="policy-proto"><option value="tcp">TCP</option><option value="udp">UDP</option><option value="any">ANY</option></select></div>
+          <div class="form-group"><label>端口（逗号分隔）</label><input type="text" id="policy-ports" placeholder="80, 443" /></div>
+        </div>
+        <div class="form-group"><label class="switch"><input type="checkbox" id="policy-same-env" /><span>仅限「同环境内」生效（防止跨环境串访）</span></label></div>
+        <div class="form-group"><label>说明</label><input type="text" id="policy-desc" /></div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-default" onclick="closeModal('policy-modal')">取消</button>
+          <button type="submit" class="btn btn-primary">保存策略</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 弹窗：提交变更审批 -->
+  <div id="change-modal" class="modal hidden">
+    <div class="modal-dialog">
+      <div class="modal-header"><h3>📝 提交变更审批单</h3><button class="close-btn" onclick="closeModal('change-modal')">×</button></div>
+      <form id="change-form">
+        <div class="form-group"><label>变更标题</label><input type="text" id="change-title" required placeholder="例如：放行生产订单服务访问 Redis" /></div>
+        <div class="form-group"><label>下发目标范围</label><select id="change-target"></select></div>
+        <div class="form-group"><label>变更背景与说明</label><textarea id="change-desc" rows="3" placeholder="说明本次调整原因、影响范围与回滚方案"></textarea></div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-default" onclick="closeModal('change-modal')">取消</button>
+          <button type="submit" class="btn btn-primary">提交审批</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 弹窗：快照 Diff 对比 -->
+  <div id="diff-modal" class="modal hidden">
+    <div class="modal-dialog modal-lg">
+      <div class="modal-header"><h3 id="diff-title">快照版本对比</h3><button class="close-btn" onclick="closeModal('diff-modal')">×</button></div>
+      <div id="diff-body"></div>
+      <div class="modal-footer"><button type="button" class="btn btn-default" onclick="closeModal('diff-modal')">关闭</button></div>
+    </div>
+  </div>
+
+  <!-- 弹窗：新建 RBAC 账号 -->
+  <div id="user-modal" class="modal hidden">
+    <div class="modal-dialog">
+      <div class="modal-header"><h3>新建系统账号</h3><button class="close-btn" onclick="closeModal('user-modal')">×</button></div>
+      <form id="user-form">
+        <div class="form-grid-2">
+          <div class="form-group"><label>用户名</label><input type="text" id="user-username" required /></div>
+          <div class="form-group"><label>显示名</label><input type="text" id="user-display" placeholder="如 张三(运维)" /></div>
+          <div class="form-group"><label>初始密码（≥6位）</label><input type="password" id="user-pass" required minlength="6" /></div>
+          <div class="form-group">
+            <label>角色</label>
+            <select id="user-role">
+              <option value="operator">operator（运维操作员）</option>
+              <option value="auditor">auditor（安全审计员）</option>
+              <option value="viewer">viewer（只读访客）</option>
+              <option value="admin">admin（超级管理员）</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-group">
+          <label>可操作环境范围（<code>*</code> 表示全部环境，或填 <code>test,qa</code> 逗号分隔）</label>
+          <input type="text" id="user-envs" value="*" placeholder="* 或 test,qa" />
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-default" onclick="closeModal('user-modal')">取消</button>
+          <button type="submit" class="btn btn-primary">创建账号</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 弹窗：外部地址簿 -->
+  <div id="zone-modal" class="modal hidden">
+    <div class="modal-dialog">
+      <div class="modal-header"><h3 id="zone-modal-title">编辑外部地址簿</h3><button class="close-btn" onclick="closeModal('zone-modal')">×</button></div>
+      <form id="zone-form">
+        <div class="form-grid-2">
+          <div class="form-group"><label>英文标识</label><input type="text" id="zone-name" required /></div>
+          <div class="form-group"><label>中文名称</label><input type="text" id="zone-label" required /></div>
+        </div>
+        <div class="form-group"><label>IP / 网段（每行一个）</label><textarea id="zone-cidrs" rows="5" required></textarea></div>
+        <div class="form-group"><label>说明</label><input type="text" id="zone-desc" /></div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-default" onclick="closeModal('zone-modal')">取消</button>
+          <button type="submit" class="btn btn-primary">保存</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 抽屉：实时任务日志 -->
+  <div id="log-drawer" class="drawer hidden">
+    <div class="drawer-backdrop" onclick="closeLogDrawer()"></div>
+    <div class="drawer-panel">
+      <div class="drawer-header">
+        <div><h3 id="log-title">任务日志</h3><span id="log-status-badge" class="badge">running</span></div>
+        <button class="close-btn" onclick="closeLogDrawer()">×</button>
+      </div>
+      <pre id="log-output" class="terminal"></pre>
+    </div>
+  </div>
+
+  <!-- 弹窗：自探测互通关系待确认 -->
+  <div id="disc-modal" class="modal hidden">
+    <div class="modal-dialog modal-lg">
+      <div class="modal-header">
+        <h3>📡 自动探测到的服务器互通关系</h3>
+        <button class="close-btn" onclick="closeModal('disc-modal')">×</button>
+      </div>
+      <div class="alert alert-info" style="margin-bottom:10px;">
+        来源说明：<code>活跃连接</code> 来自 <code>ss -tnH state established</code>（零额外发包、最准确）；<code>端口可达</code> 来自常用端口轻量 TCP 探测（0.4s 超时）。勾选确认后可<strong>一键转化为正式单向放行策略</strong>。
+      </div>
+      <table class="table">
+        <thead>
+          <tr>
+            <th style="width:36px;"><input type="checkbox" id="disc-check-all" onchange="toggleAllDisc(this.checked)" /></th>
+            <th>源主机</th>
+            <th>目标主机</th>
+            <th>协议 / 端口</th>
+            <th>探测来源</th>
+            <th>状态</th>
+          </tr>
+        </thead>
+        <tbody id="disc-tbody"></tbody>
+      </table>
+      <div id="disc-empty" class="empty-state hidden">暂无探测记录，请先点击「📡 自探测互通关系」运行一次只读探测。</div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-default" onclick="clearDiscoveredLinks()">清空记录</button>
+        <button type="button" class="btn btn-default" onclick="closeModal('disc-modal')">关闭</button>
+        <button type="button" class="btn btn-primary" onclick="promoteSelectedLinks()">一键转为放行策略</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

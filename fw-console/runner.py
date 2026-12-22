@@ -1,0 +1,943 @@
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+import yaml
+
+import db
+
+ANSIBLE_SRC_DIR = Path(os.environ.get("FW_ANSIBLE_DIR", "/app/ansible-firewall"))
+_RUN_LOCK = threading.Lock()
+
+ACTION_PLAYBOOK = {
+    "discover": "playbooks/discover.yml",
+    "check": "playbooks/check.yml",
+    "apply": "playbooks/apply.yml",
+    "audit": "playbooks/audit.yml",
+    "block_ip": "playbooks/block-ip.yml",
+    "reconcile": "playbooks/apply.yml",
+    "probe_topo": "playbooks/discover_connections.yml",
+}
+
+
+def _to_cidr(ip: str) -> str:
+    ip = ip.strip()
+    if "/" in ip:
+        return ip
+    return f"{ip}/128" if ":" in ip else f"{ip}/32"
+
+
+def _slug(text: str) -> str:
+    s = re.sub(r"[^a-zA-Z0-9_]+", "_", text).strip("_")
+    return s or "x"
+
+
+def _split_vals(val: str) -> List[str]:
+    return [x.strip() for x in re.split(r"[,，;\s]+", val or "") if x.strip()]
+
+
+def _ip_in_cidrs(ip_str: str, cidrs: List[str]) -> bool:
+    try:
+        ip_obj = ipaddress.ip_address(ip_str.strip())
+    except ValueError:
+        return False
+    for c in cidrs:
+        try:
+            if ip_obj in ipaddress.ip_network(c.strip(), strict=False):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _match_hosts_fn(hosts: List[Dict[str, Any]]):
+    def match_hosts(obj_type: str, obj_value: str) -> List[Dict[str, Any]]:
+        vals = _split_vals(obj_value)
+        if obj_type == "env":
+            return [h for h in hosts if h["env_code"] in vals]
+        if obj_type == "host":
+            return [h for h in hosts if h["name"] in vals]
+        if obj_type == "tag":
+            return [h for h in hosts if any(t in h.get("tags", []) for t in vals)]
+        return []
+    return match_hosts
+
+
+def compile_firewall_plan() -> Dict[str, Any]:
+    envs = db.list_environments()
+    hosts = db.list_hosts(include_secret=False)
+    zones = db.list_zones()
+    policies = db.list_policies()  # already ordered by priority ASC, id ASC
+    settings = db.get_all_settings()
+
+    env_map = {e["code"]: e for e in envs}
+    host_map = {h["name"]: h for h in hosts}
+    match_hosts = _match_hosts_fn(hosts)
+
+    fw_zones: Dict[str, List[str]] = {}
+    for z in zones:
+        fw_zones[z["name"]] = list(z["cidrs"])
+
+    for e in envs:
+        code = e["code"]
+        cidrs = list(e["cidrs"])
+        for h in hosts:
+            if h["env_code"] == code:
+                c = _to_cidr(h["ip"])
+                if c not in cidrs:
+                    cidrs.append(c)
+        if cidrs:
+            fw_zones[f"env_{_slug(code)}"] = cidrs
+
+    for h in hosts:
+        fw_zones[f"host_{_slug(h['name'])}"] = [_to_cidr(h["ip"])]
+
+    all_tags: Set[str] = set()
+    for h in hosts:
+        all_tags.update(h.get("tags", []))
+
+    for tag in all_tags:
+        cidrs = sorted({_to_cidr(h["ip"]) for h in hosts if tag in h.get("tags", [])})
+        if cidrs:
+            fw_zones[f"tag_{_slug(tag)}"] = cidrs
+        for e in envs:
+            ec = e["code"]
+            ecidrs = sorted({_to_cidr(h["ip"]) for h in hosts if h["env_code"] == ec and tag in h.get("tags", [])})
+            if ecidrs:
+                fw_zones[f"envtag_{_slug(ec)}_{_slug(tag)}"] = ecidrs
+
+    def resolve_source_zones(obj_type: str, obj_value: str, target_env: Optional[str] = None) -> List[str]:
+        if obj_type == "any":
+            return ["any"]
+        vals = _split_vals(obj_value)
+        znames: List[str] = []
+        if obj_type == "zone":
+            for v in vals:
+                if fw_zones.get(v):
+                    znames.append(v)
+        elif obj_type == "env":
+            for v in vals:
+                if target_env and v != target_env:
+                    continue
+                k = f"env_{_slug(v)}"
+                if fw_zones.get(k):
+                    znames.append(k)
+        elif obj_type == "host":
+            for v in vals:
+                h = host_map.get(v)
+                if not h or (target_env and h["env_code"] != target_env):
+                    continue
+                k = f"host_{_slug(v)}"
+                if fw_zones.get(k):
+                    znames.append(k)
+        elif obj_type == "tag":
+            for v in vals:
+                k = f"envtag_{_slug(target_env)}_{_slug(v)}" if target_env else f"tag_{_slug(v)}"
+                if fw_zones.get(k):
+                    znames.append(k)
+        return list(dict.fromkeys(znames))
+
+    per_host_rules: Dict[str, List[Dict[str, Any]]] = {h["name"]: [] for h in hosts}
+
+    # Explicit policies in strict priority order (first-match semantics in nftables)
+    for p in policies:
+        if not p.get("enabled", True):
+            continue
+        p_action = p.get("action", "allow")
+        proto = p.get("proto", "tcp")
+        ports = p.get("ports", []) if proto != "any" else []
+        same_env = bool(p.get("same_env_only"))
+        rule_base_name = f"p{p['id']}-{_slug(p['name'])[:26]}"
+
+        dst_hosts = match_hosts(p["dst_type"], p["dst_value"])
+        for dh in dst_hosts:
+            srcs = resolve_source_zones(
+                p["src_type"], p["src_value"],
+                target_env=dh["env_code"] if same_env else None,
+            )
+            if not srcs:
+                continue
+            per_host_rules[dh["name"]].append({
+                "name": rule_base_name,
+                "action": p_action,
+                "priority": p.get("priority", 100),
+                "proto": proto,
+                "ports": ports,
+                "sources": srcs,
+                "_desc": f"[#{p.get('priority', 100)}] {p['name']} ({'显式拒绝' if p_action == 'deny' else ('单向放行' if p['direction'] == 'oneway' else '双向')})",
+            })
+
+        if p.get("direction") == "bidirectional" and p["src_type"] in ("env", "host", "tag"):
+            src_hosts = match_hosts(p["src_type"], p["src_value"])
+            for sh in src_hosts:
+                rev_srcs = resolve_source_zones(
+                    p["dst_type"], p["dst_value"],
+                    target_env=sh["env_code"] if same_env else None,
+                )
+                if not rev_srcs:
+                    continue
+                per_host_rules[sh["name"]].append({
+                    "name": f"{rule_base_name}-rev",
+                    "action": p_action,
+                    "priority": p.get("priority", 100),
+                    "proto": proto,
+                    "ports": ports,
+                    "sources": rev_srcs,
+                    "_desc": f"[#{p.get('priority', 100)}] {p['name']} (双向反向)",
+                })
+
+    # Intra-env allow-all appended after explicit policies so explicit DENY rules can override it
+    for h in hosts:
+        env_obj = env_map.get(h["env_code"])
+        if env_obj and env_obj["intra_allow_all"]:
+            ez = f"env_{_slug(h['env_code'])}"
+            if fw_zones.get(ez):
+                per_host_rules[h["name"]].append({
+                    "name": f"intra-env-{_slug(h['env_code'])}",
+                    "action": "allow",
+                    "priority": 9999,
+                    "proto": "any",
+                    "ports": [],
+                    "sources": [ez],
+                    "_desc": f"同环境({env_obj['name']})内默认互通",
+                })
+
+    # Environment isolation matrix (only ALLOW policies open cells)
+    env_codes = [e["code"] for e in envs]
+    matrix: Dict[str, Dict[str, List[str]]] = {a: {b: [] for b in env_codes} for a in env_codes}
+    for e in envs:
+        if e["intra_allow_all"]:
+            matrix[e["code"]][e["code"]].append("同环境全通")
+
+    def envs_of_obj(obj_type: str, obj_value: str) -> List[str]:
+        vals = _split_vals(obj_value)
+        if obj_type == "env":
+            return [v for v in vals if v in env_map]
+        if obj_type == "host":
+            return list(dict.fromkeys(host_map[v]["env_code"] for v in vals if v in host_map))
+        if obj_type == "tag":
+            return list(dict.fromkeys(h["env_code"] for h in hosts if any(t in h.get("tags", []) for t in vals)))
+        return []
+
+    for p in policies:
+        if not p.get("enabled", True) or p.get("action", "allow") == "deny":
+            continue
+        if p["src_type"] in ("any", "zone"):
+            continue
+        s_envs = envs_of_obj(p["src_type"], p["src_value"])
+        d_envs = envs_of_obj(p["dst_type"], p["dst_value"])
+        port_txt = f"{p['proto'].upper()}:{','.join(map(str, p['ports']))}" if p.get("ports") else p["proto"].upper()
+        tag_str = f"{p['name']}({port_txt})"
+        for se in s_envs:
+            for de in d_envs:
+                if p.get("same_env_only") and se != de:
+                    continue
+                if tag_str not in matrix[se][de]:
+                    matrix[se][de].append(tag_str)
+                if p.get("direction") == "bidirectional" and tag_str not in matrix[de][se]:
+                    matrix[de][se].append(tag_str)
+
+    global_ssh_port = int(settings.get("fw_ssh_port", "22"))
+    host_preview: Dict[str, List[Dict[str, Any]]] = {}
+    for h in hosts:
+        hname = h["name"]
+        rows = [{
+            "name": "ssh-from-mgmt",
+            "action": "allow",
+            "priority": 0,
+            "proto": "tcp",
+            "ports": [h["ssh_port"]],
+            "sources": ["mgmt_net"],
+            "resolved_cidrs": fw_zones.get("mgmt_net", []),
+            "desc": "[#0] 基线：仅管理网段允许 SSH",
+        }]
+        for r in per_host_rules[hname]:
+            resolved: List[str] = []
+            for s in r["sources"]:
+                if s == "any":
+                    resolved.append("0.0.0.0/0 (any)")
+                else:
+                    resolved.extend(fw_zones.get(s, []))
+            rows.append({
+                "name": r["name"],
+                "action": r.get("action", "allow"),
+                "priority": r.get("priority", 100),
+                "proto": r["proto"],
+                "ports": r["ports"],
+                "sources": r["sources"],
+                "resolved_cidrs": list(dict.fromkeys(resolved)),
+                "desc": r.get("_desc", ""),
+            })
+        host_preview[hname] = rows
+
+    # Server-to-server topology (ALLOW edges; explicit DENY overrides display when exact match exists)
+    topo_nodes = [
+        {
+            "id": h["name"],
+            "name": h["name"],
+            "ip": h["ip"],
+            "ssh_port": h["ssh_port"],
+            "env_code": h["env_code"],
+            "tags": h.get("tags", []),
+            "health_status": h.get("health_status", "unknown"),
+            "drift_detail": h.get("drift_detail", ""),
+            "notes": h.get("notes", ""),
+        }
+        for h in hosts
+    ]
+    edge_map: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+
+    def add_edge(src_id: str, dst_id: str, direction: str, proto: str, ports: List[Any],
+                 policy_name: str, external: bool = False, policy_meta: Optional[Dict[str, Any]] = None):
+        if src_id == dst_id:
+            return
+        port_txt = f"{proto.upper()}:{','.join(map(str, ports))}" if ports else f"{proto.upper()}:ALL"
+        if direction == "bidirectional":
+            a, b = sorted([src_id, dst_id])
+            key = (a, b, "bi")
+            s_out, d_out = a, b
+        else:
+            key = (src_id, dst_id, "one")
+            s_out, d_out = src_id, dst_id
+
+        src_env = host_map[s_out]["env_code"] if s_out in host_map else "__ext__"
+        dst_env = host_map[d_out]["env_code"] if d_out in host_map else "__ext__"
+        cross_env = (not external) and (src_env != dst_env)
+
+        detail = policy_meta or {
+            "id": None, "name": policy_name, "action": "allow", "direction": direction,
+            "proto": proto, "ports": ports, "same_env_only": False, "description": "", "is_intra": False,
+        }
+
+        if key not in edge_map:
+            edge_map[key] = {
+                "src": s_out, "dst": d_out, "src_env": src_env, "dst_env": dst_env,
+                "direction": direction, "cross_env": cross_env, "external": external,
+                "labels": [port_txt], "policies": [policy_name], "policy_details": [detail],
+            }
+        else:
+            if port_txt not in edge_map[key]["labels"]:
+                edge_map[key]["labels"].append(port_txt)
+            if policy_name not in edge_map[key]["policies"]:
+                edge_map[key]["policies"].append(policy_name)
+                edge_map[key]["policy_details"].append(detail)
+
+    for e in envs:
+        if e["intra_allow_all"]:
+            members = [h["name"] for h in hosts if h["env_code"] == e["code"]]
+            for i in range(len(members)):
+                for j in range(i + 1, len(members)):
+                    add_edge(
+                        members[i], members[j], "bidirectional", "any", [],
+                        f"同环境({e['name']})互通",
+                        policy_meta={
+                            "id": None, "env_code": e["code"], "name": f"同环境({e['name']})默认互通",
+                            "action": "allow", "direction": "bidirectional", "proto": "any", "ports": [],
+                            "same_env_only": True, "is_intra": True,
+                            "description": f"由「环境与隔离域」中 {e['name']} 的「同环境内默认互通」开关自动生成",
+                        },
+                    )
+
+    for p in policies:
+        if not p.get("enabled", True) or p.get("action", "allow") == "deny":
+            continue
+        proto = p.get("proto", "tcp")
+        ports = p.get("ports", []) if proto != "any" else []
+        same_env = bool(p.get("same_env_only"))
+        dst_hosts = match_hosts(p["dst_type"], p["dst_value"])
+        p_meta = {
+            "id": p["id"], "priority": p.get("priority", 100), "action": "allow", "name": p["name"],
+            "direction": p.get("direction", "oneway"),
+            "src_type": p["src_type"], "src_value": p["src_value"],
+            "dst_type": p["dst_type"], "dst_value": p["dst_value"],
+            "same_env_only": same_env, "proto": proto, "ports": ports,
+            "description": p.get("description", ""), "is_intra": False,
+        }
+        if p["src_type"] in ("any", "zone"):
+            ext_id = "__ext__:any" if p["src_type"] == "any" else f"__ext__:{p['src_value']}"
+            for dh in dst_hosts:
+                add_edge(ext_id, dh["name"], "oneway", proto, ports, p["name"], external=True, policy_meta=p_meta)
+        else:
+            src_hosts = match_hosts(p["src_type"], p["src_value"])
+            for sh in src_hosts:
+                for dh in dst_hosts:
+                    if same_env and sh["env_code"] != dh["env_code"]:
+                        continue
+                    add_edge(sh["name"], dh["name"], p.get("direction", "oneway"), proto, ports, p["name"], external=False, policy_meta=p_meta)
+
+    return {
+        "fw_zones": fw_zones,
+        "per_host_rules": per_host_rules,
+        "matrix": matrix,
+        "envs": envs,
+        "host_preview": host_preview,
+        "global_ssh_port": global_ssh_port,
+        "topology": {"envs": envs, "nodes": topo_nodes, "edges": list(edge_map.values())},
+    }
+
+
+# --- Area 1: Policy Conflict / Redundancy / Orphan / Zombie Analyzer ---
+def analyze_policies() -> Dict[str, Any]:
+    policies = db.list_policies()
+    hosts = db.list_hosts(include_secret=False)
+    zones = {z["name"]: z for z in db.list_zones()}
+    match_hosts = _match_hosts_fn(hosts)
+
+    issues: List[Dict[str, Any]] = []
+    seen_sig: Dict[tuple, Dict[str, Any]] = {}
+    enabled_policies = [p for p in policies if p.get("enabled", True)]
+
+    for p in policies:
+        if not p.get("enabled", True):
+            continue
+        dst_hosts = match_hosts(p["dst_type"], p["dst_value"])
+        if not dst_hosts:
+            issues.append({
+                "type": "orphan", "severity": "warning", "policy_id": p["id"], "policy_name": p["name"],
+                "message": f"孤儿策略：目标 {p['dst_type']}={p['dst_value']} 未匹配到任何服务器",
+            })
+        if p["src_type"] in ("env", "host", "tag") and not match_hosts(p["src_type"], p["src_value"]):
+            issues.append({
+                "type": "orphan", "severity": "warning", "policy_id": p["id"], "policy_name": p["name"],
+                "message": f"孤儿策略：源 {p['src_type']}={p['src_value']} 未匹配到任何服务器",
+            })
+        if p["src_type"] == "zone":
+            for v in _split_vals(p["src_value"]):
+                if v not in zones or not zones[v]["cidrs"]:
+                    issues.append({
+                        "type": "orphan", "severity": "warning", "policy_id": p["id"], "policy_name": p["name"],
+                        "message": f"孤儿策略：外部地址簿 '{v}' 不存在或为空",
+                    })
+
+        # Duplicate check
+        sig = (
+            p.get("action", "allow"), p["direction"], p["src_type"],
+            ",".join(sorted(_split_vals(p["src_value"]))),
+            p["dst_type"], ",".join(sorted(_split_vals(p["dst_value"]))),
+            bool(p.get("same_env_only")), p["proto"],
+            tuple(sorted(str(x) for x in p.get("ports", []))),
+        )
+        if sig in seen_sig:
+            issues.append({
+                "type": "duplicate", "severity": "error", "policy_id": p["id"], "policy_name": p["name"],
+                "message": f"重复策略：与优先级更高的「{seen_sig[sig]['name']}」完全重复",
+            })
+        else:
+            seen_sig[sig] = p
+
+        # Zombie rule check (0 hits)
+        if (p.get("hit_count") or 0) == 0:
+            issues.append({
+                "type": "zombie", "severity": "info", "policy_id": p["id"], "policy_name": p["name"],
+                "message": "零命中规则：尚未采集到命中计数（可能是未下发或长期未使用的僵尸规则）",
+            })
+
+    # Shadowing check (earlier broader rule covers later narrower rule on same dst & ports)
+    for i in range(len(enabled_policies)):
+        hi = enabled_policies[i]
+        hi_dst = {h["name"] for h in match_hosts(hi["dst_type"], hi["dst_value"])}
+        hi_ports = {str(x) for x in hi.get("ports", [])}
+        for j in range(i + 1, len(enabled_policies)):
+            lo = enabled_policies[j]
+            lo_dst = {h["name"] for h in match_hosts(lo["dst_type"], lo["dst_value"])}
+            if not lo_dst or not lo_dst.issubset(hi_dst):
+                continue
+            lo_ports = {str(x) for x in lo.get("ports", [])}
+            proto_cov = hi["proto"] == "any" or hi["proto"] == lo["proto"]
+            port_cov = hi["proto"] == "any" or not hi_ports or (lo_ports and lo_ports.issubset(hi_ports))
+            src_cov = (
+                hi["src_type"] == "any"
+                or (hi["src_type"] == lo["src_type"] and set(_split_vals(lo["src_value"])).issubset(set(_split_vals(hi["src_value"]))))
+            )
+            if proto_cov and port_cov and src_cov and bool(hi.get("same_env_only")) == bool(lo.get("same_env_only")):
+                # Skip exact duplicate already reported
+                if hi.get("action", "allow") != lo.get("action", "allow"):
+                    issues.append({
+                        "type": "conflict", "severity": "error", "policy_id": lo["id"], "policy_name": lo["name"],
+                        "message": f"策略冲突：已被更高优先级的「{hi['name']}」({hi.get('action','allow').upper()}) 覆盖遮蔽",
+                    })
+                else:
+                    issues.append({
+                        "type": "shadowed", "severity": "warning", "policy_id": lo["id"], "policy_name": lo["name"],
+                        "message": f"冗余遮蔽：已被更高优先级的「{hi['name']}」完全覆盖",
+                    })
+
+    counts = {
+        "conflict": sum(1 for x in issues if x["type"] == "conflict"),
+        "duplicate": sum(1 for x in issues if x["type"] == "duplicate"),
+        "shadowed": sum(1 for x in issues if x["type"] == "shadowed"),
+        "orphan": sum(1 for x in issues if x["type"] == "orphan"),
+        "zombie": sum(1 for x in issues if x["type"] == "zombie"),
+    }
+    return {"issues": issues, "counts": counts}
+
+
+# --- Area 2: Packet Tracer (连通性预检 / 路径仿真) ---
+def trace_packet(src_ip: str, dst_ip: str, proto: str = "tcp", port: int = 80) -> Dict[str, Any]:
+    hosts = db.list_hosts(include_secret=False)
+    envs = {e["code"]: e for e in db.list_environments()}
+    plan = compile_firewall_plan()
+    fw_zones = plan["fw_zones"]
+    policies = db.list_policies()
+    match_hosts = _match_hosts_fn(hosts)
+
+    src_host = next((h for h in hosts if h["ip"] == src_ip.strip() or h["name"] == src_ip.strip()), None)
+    dst_host = next((h for h in hosts if h["ip"] == dst_ip.strip() or h["name"] == dst_ip.strip()), None)
+    src_ip_real = src_host["ip"] if src_host else src_ip.strip()
+    dst_ip_real = dst_host["ip"] if dst_host else dst_ip.strip()
+
+    steps: List[Dict[str, Any]] = []
+    steps.append({
+        "stage": "识别端点",
+        "detail": f"源：{src_host['name'] + ' (' + src_ip_real + ', ' + src_host['env_code'] + ')' if src_host else '外部IP ' + src_ip_real}  →  目标：{dst_host['name'] + ' (' + dst_ip_real + ', ' + dst_host['env_code'] + ')' if dst_host else '未知IP ' + dst_ip_real}  [{proto.upper()}:{port}]",
+    })
+
+    if not dst_host:
+        return {
+            "verdict": "UNKNOWN",
+            "matched_rule": None,
+            "src_host": src_host["name"] if src_host else src_ip_real,
+            "dst_host": dst_ip_real,
+            "reason": "目标 IP 不在当前控制台纳管主机列表中",
+            "steps": steps,
+        }
+
+    # Step 1: Loopback
+    if src_ip_real == dst_ip_real or src_ip_real.startswith("127."):
+        steps.append({"stage": "回环放行", "detail": "命中 iif lo accept"})
+        return {
+            "verdict": "ALLOW", "matched_rule": {"name": "loopback", "action": "allow"},
+            "src_host": src_host["name"] if src_host else src_ip_real, "dst_host": dst_host["name"],
+            "reason": "本机回环流量默认放行", "steps": steps,
+        }
+
+    # Step 2: Baseline SSH from mgmt_net
+    mgmt_cidrs = fw_zones.get("mgmt_net", [])
+    if proto.lower() == "tcp" and int(port) == int(dst_host["ssh_port"]) and _ip_in_cidrs(src_ip_real, mgmt_cidrs):
+        steps.append({"stage": "基线规则 [#0]", "detail": f"命中 ssh-from-mgmt（源属于 mgmt_net: {', '.join(mgmt_cidrs)}）"})
+        return {
+            "verdict": "ALLOW",
+            "matched_rule": {"id": None, "priority": 0, "name": "ssh-from-mgmt", "action": "allow"},
+            "src_host": src_host["name"] if src_host else src_ip_real, "dst_host": dst_host["name"],
+            "reason": "命中管理网段 SSH 基线放行规则", "steps": steps,
+        }
+
+    # Step 3: Evaluate policies in priority order
+    def matches_src(p_src_type: str, p_src_val: str, same_env: bool) -> bool:
+        if p_src_type == "any":
+            return True
+        if p_src_type == "zone":
+            cidrs: List[str] = []
+            for z in _split_vals(p_src_val):
+                cidrs.extend(fw_zones.get(z, []))
+            return _ip_in_cidrs(src_ip_real, cidrs)
+        if not src_host:
+            return False
+        if same_env and src_host["env_code"] != dst_host["env_code"]:
+            return False
+        return any(h["name"] == src_host["name"] for h in match_hosts(p_src_type, p_src_val))
+
+    for p in policies:
+        if not p.get("enabled", True):
+            continue
+        same_env = bool(p.get("same_env_only"))
+        p_proto = p.get("proto", "tcp")
+        p_ports = [int(x) for x in p.get("ports", []) if str(x).isdigit()]
+        proto_ok = (p_proto == "any") or (p_proto == proto.lower())
+        port_ok = (p_proto == "any") or (not p_ports) or (int(port) in p_ports)
+        if not (proto_ok and port_ok):
+            continue
+
+        # Forward check: dst_host matches policy dst AND src_ip matches policy src
+        dst_ok = any(h["name"] == dst_host["name"] for h in match_hosts(p["dst_type"], p["dst_value"]))
+        if dst_ok and matches_src(p["src_type"], p["src_value"], same_env):
+            act = p.get("action", "allow").upper()
+            steps.append({
+                "stage": f"策略 [#{p.get('priority', 100)}] {p['name']}",
+                "detail": f"正向命中，动作 = {act}",
+            })
+            return {
+                "verdict": "ALLOW" if act == "ALLOW" else "DENY",
+                "matched_rule": p,
+                "src_host": src_host["name"] if src_host else src_ip_real,
+                "dst_host": dst_host["name"],
+                "reason": f"命中策略「{p['name']}」({act})",
+                "steps": steps,
+            }
+
+        # Reverse check for bidirectional
+        if p.get("direction") == "bidirectional" and p["src_type"] in ("env", "host", "tag"):
+            rev_dst_ok = any(h["name"] == dst_host["name"] for h in match_hosts(p["src_type"], p["src_value"]))
+            if rev_dst_ok and matches_src(p["dst_type"], p["dst_value"], same_env):
+                act = p.get("action", "allow").upper()
+                steps.append({
+                    "stage": f"策略 [#{p.get('priority', 100)}] {p['name']} (双向反向)",
+                    "detail": f"反向命中，动作 = {act}",
+                })
+                return {
+                    "verdict": "ALLOW" if act == "ALLOW" else "DENY",
+                    "matched_rule": p,
+                    "src_host": src_host["name"] if src_host else src_ip_real,
+                    "dst_host": dst_host["name"],
+                    "reason": f"命中双向策略「{p['name']}」({act})",
+                    "steps": steps,
+                }
+
+    # Step 4: Intra-env allow all
+    dst_env = envs.get(dst_host["env_code"])
+    if src_host and dst_env and dst_env["intra_allow_all"] and src_host["env_code"] == dst_host["env_code"]:
+        steps.append({"stage": "同环境互通", "detail": f"环境 {dst_env['name']} 开启了「同环境默认互通」"})
+        return {
+            "verdict": "ALLOW",
+            "matched_rule": {"id": None, "priority": 9999, "name": f"同环境({dst_env['name']})默认互通", "action": "allow"},
+            "src_host": src_host["name"], "dst_host": dst_host["name"],
+            "reason": f"命中 {dst_env['name']} 同环境默认互通", "steps": steps,
+        }
+
+    # Step 5: Default DROP
+    if src_host and src_host["env_code"] != dst_host["env_code"]:
+        reason = f"跨环境严格隔离（{src_host['env_code']} → {dst_host['env_code']} 未命中任何放行策略），触发默认拒绝 (DROP)"
+    else:
+        reason = f"未命中任何放行策略（{proto.upper()}:{port}），触发宿主机入站默认拒绝 (DROP)"
+    steps.append({"stage": "默认策略 (policy drop)", "detail": reason})
+    return {
+        "verdict": "DEFAULT_DROP",
+        "matched_rule": None,
+        "src_host": src_host["name"] if src_host else src_ip_real,
+        "dst_host": dst_host["name"],
+        "reason": reason,
+        "steps": steps,
+    }
+
+
+def send_webhook_alert(title: str, message: str) -> bool:
+    settings = db.get_all_settings()
+    url = (settings.get("alert_webhook_url") or "").strip()
+    if not url:
+        return False
+    payload = json.dumps({
+        "msgtype": "text",
+        "text": {"content": f"[防火墙控制台告警] {title}\n{message}"},
+        "title": title,
+        "message": message,
+    }, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=6):
+            return True
+    except Exception:
+        return False
+
+
+def _build_runtime_dir() -> Path:
+    workdir = Path(tempfile.mkdtemp(prefix="fw-run-"))
+    os.chmod(workdir, 0o700)
+
+    shutil.copytree(ANSIBLE_SRC_DIR / "playbooks", workdir / "playbooks")
+    shutil.copytree(ANSIBLE_SRC_DIR / "roles", workdir / "roles")
+
+    inv_dir = workdir / "inventory"
+    inv_dir.mkdir(parents=True, exist_ok=True)
+    keys_dir = workdir / "keys"
+    keys_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(keys_dir, 0o700)
+
+    strict_hk = settings.get("ssh_host_key_checking", "false").lower() == "true"
+    ssh_args = (
+        "-o ControlMaster=auto -o ControlPersist=60s"
+        if strict_hk
+        else "-o ControlMaster=auto -o ControlPersist=60s -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
+    )
+    (workdir / "ansible.cfg").write_text(
+        "[defaults]\n"
+        "inventory = inventory/hosts.ini\n"
+        "roles_path = roles\n"
+        f"host_key_checking = {'True' if strict_hk else 'False'}\n"
+        "retry_files_enabled = False\n"
+        "stdout_callback = default\n"
+        "force_color = False\n"
+        "[ssh_connection]\n"
+        "pipelining = True\n"
+        f"ssh_args = {ssh_args}\n",
+        encoding="utf-8",
+    )
+
+    hosts = db.list_hosts(include_secret=True)
+    settings = db.get_all_settings()
+    plan = compile_firewall_plan()
+    global_ssh_port = plan["global_ssh_port"]
+
+    gv_dir = workdir / "playbooks" / "group_vars"
+    for f in gv_dir.glob("*.yml"):
+        f.unlink()
+    host_vars_dir = workdir / "playbooks" / "host_vars"
+    for f in host_vars_dir.glob("*.yml"):
+        f.unlink()
+
+    host_lines: List[str] = ["[all_managed]"]
+    env_groups: Dict[str, List[str]] = {}
+
+    for h in hosts:
+        hname = h["name"]
+        parts = [hname, f"ansible_host={h['ip']}", f"ansible_port={h['ssh_port']}", f"ansible_user={h['ssh_user']}"]
+        if h["auth_type"] == "ssh_key" and h.get("secret"):
+            key_file = keys_dir / f"{hname}.key"
+            kc = h["secret"].replace("\r\n", "\n")
+            if not kc.endswith("\n"):
+                kc += "\n"
+            key_file.write_text(kc, encoding="utf-8")
+            os.chmod(key_file, 0o600)
+            parts.append(f"ansible_ssh_private_key_file={key_file}")
+        elif h["auth_type"] == "password" and h.get("secret"):
+            escaped = h["secret"].replace("'", "'\"'\"'")
+            parts.append(f"ansible_password='{escaped}'")
+            parts.append(f"ansible_become_password='{escaped}'")
+        host_lines.append(" ".join(parts))
+        env_groups.setdefault(f"env_{_slug(h['env_code'])}", []).append(hname)
+
+        clean_rules = [
+            {
+                "name": r["name"],
+                "action": r.get("action", "allow"),
+                "proto": r["proto"],
+                "ports": r["ports"],
+                "sources": r["sources"],
+            }
+            for r in plan["per_host_rules"].get(hname, [])
+        ]
+        hv: Dict[str, Any] = {"fw_host_rules": clean_rules}
+        if int(h["ssh_port"]) != global_ssh_port:
+            hv["ansible_port"] = int(h["ssh_port"])
+            hv["fw_ssh_port"] = int(h["ssh_port"])
+        (host_vars_dir / f"{hname}.yml").write_text(
+            yaml.safe_dump(hv, allow_unicode=True, sort_keys=False), encoding="utf-8"
+        )
+
+    ini_sections = ["\n".join(host_lines)]
+    for gname, members in env_groups.items():
+        ini_sections.append(f"[{gname}]\n" + "\n".join(members))
+    (inv_dir / "hosts.ini").write_text("\n\n".join(ini_sections) + "\n", encoding="utf-8")
+
+    all_vars = {
+        "fw_zones": plan["fw_zones"],
+        "fw_ssh_port": global_ssh_port,
+        "fw_rollback_seconds": int(settings.get("fw_rollback_seconds", "180")),
+        "fw_log_drops": settings.get("fw_log_drops", "true").lower() == "true",
+        "fw_baseline_rules": [
+            {"name": "ssh-from-mgmt", "action": "allow", "proto": "tcp", "ports": ["{{ fw_ssh_port | default(22) }}"], "sources": ["mgmt_net"]}
+        ],
+    }
+    (gv_dir / "all.yml").write_text(yaml.safe_dump(all_vars, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    return workdir
+
+
+def _extract_discover_summary(output: str):
+    for h in db.list_hosts():
+        hname = h["name"]
+        m = re.search(rf'"{re.escape(hname)}\s+([^"]+)"', output)
+        if m:
+            info = m.group(1)
+            nft_m = re.search(r'"nft:\s*([^"]+)"', output[m.end():m.end() + 500])
+            if nft_m:
+                info += f" | {nft_m.group(1)}"
+            db.update_host_health(hname, "online", "", info[:220])
+        elif f"fatal: [{hname}]: UNREACHABLE" in output:
+            db.update_host_health(hname, "offline", "SSH 不可达")
+
+
+def _extract_audit_data(output: str):
+    hits: Dict[int, int] = {}
+    drops: List[Dict[str, Any]] = []
+    drift_alerts: List[str] = []
+
+    for m in re.finditer(r'__FW_AUDIT__:(\{.*?\})(?:\\n|"|\r?\n)', output):
+        raw_json = m.group(1).replace('\\"', '"')
+        try:
+            data = json.loads(raw_json)
+        except Exception:
+            continue
+        hname = data.get("host", "")
+        table_lines = "\n".join(data.get("table_lines", []))
+        fw_svcs = data.get("fw_services", [])
+        table_rc = data.get("table_rc", 1)
+
+        # 1. Counter hit counts
+        for cm in re.finditer(r'counter\s+packets\s+(\d+)\s+bytes\s+\d+\s+(?:accept|drop)\s+comment\s+"p(\d+)-', table_lines):
+            pkts, pid = int(cm.group(1)), int(cm.group(2))
+            hits[pid] = hits.get(pid, 0) + pkts
+
+        # 2. Parse DROP kernel logs (with SHA256 fingerprint for deduplication)
+        for line in data.get("drop_logs", []):
+            src_m = re.search(r'\bSRC=([^\s]+)', line)
+            dst_m = re.search(r'\bDST=([^\s]+)', line)
+            dpt_m = re.search(r'\bDPT=(\d+)', line)
+            pro_m = re.search(r'\bPROTO=([^\s]+)', line)
+            if src_m:
+                lhash = hashlib.sha256(f"{hname}|{line.strip()}".encode("utf-8")).hexdigest()
+                drops.append({
+                    "host_name": hname,
+                    "src_ip": src_m.group(1),
+                    "dst_ip": dst_m.group(1) if dst_m else "",
+                    "dst_port": int(dpt_m.group(1)) if dpt_m else 0,
+                    "proto": (pro_m.group(1) if pro_m else "tcp").lower(),
+                    "reason": "default_drop",
+                    "log_hash": lhash,
+                })
+
+        # 3. Conflict / drift health update
+        active_other = [s for i, s in enumerate(("firewalld", "ufw")) if i < len(fw_svcs) and fw_svcs[i].strip() == "active"]
+        if active_other:
+            detail = f"检测到 {'/'.join(active_other)} 正在运行，可能与 fw_managed 产生双重拦截冲突"
+            db.update_host_health(hname, "drift", detail)
+            drift_alerts.append(f"{hname}: {detail}")
+        elif table_rc != 0:
+            db.update_host_health(hname, "unknown", "尚未下发 inet fw_managed 表")
+        else:
+            db.update_host_health(hname, "online", "")
+
+    # Fallback regex counter parsing if debug output escaped differently
+    if not hits:
+        for cm in re.finditer(r'counter\s+packets\s+(\d+)\s+bytes\s+\d+\s+(?:accept|drop)\s+comment\s+"p(\d+)-', output):
+            pkts, pid = int(cm.group(1)), int(cm.group(2))
+            hits[pid] = hits.get(pid, 0) + pkts
+
+    if hits:
+        db.update_policy_hits(hits)
+    if drops:
+        db.add_drop_logs(drops)
+    if drift_alerts and db.get_all_settings().get("alert_enabled") == "true":
+        send_webhook_alert("审计发现防火墙冲突/漂移", "\n".join(drift_alerts[:10]))
+
+
+def _extract_probe_data(output: str):
+    links: List[Dict[str, Any]] = []
+    for m in re.finditer(r'__FW_PROBE__:(\{.*?\})(?:\\n|"|\r?\n)', output):
+        raw_json = m.group(1).replace('\\"', '"')
+        try:
+            data = json.loads(raw_json)
+        except Exception:
+            continue
+        src = data.get("host", "")
+        if not src:
+            continue
+        for item in data.get("active_peers", []):
+            links.append({
+                "src_host": src, "dst_host": item["dst"],
+                "proto": item.get("proto", "tcp"), "port": int(item["port"]),
+                "source": "active_conn",
+            })
+        for item in data.get("reachable_peers", []):
+            links.append({
+                "src_host": src, "dst_host": item["dst"],
+                "proto": item.get("proto", "tcp"), "port": int(item["port"]),
+                "source": "tcp_probe",
+            })
+        lports = data.get("listening", [])
+        if lports:
+            db.update_host_health(src, "online", "", f"监听端口: {', '.join(map(str, lports[:12]))}")
+    if links:
+        db.save_discovered_links(links)
+    return len(links)
+
+
+def start_task(action: str, target: str = "all", params: Optional[Dict[str, Any]] = None, triggered_by: str = "manual") -> int:
+    if action not in ACTION_PLAYBOOK:
+        raise ValueError(f"Unsupported action: {action}")
+    params = params or {}
+    task_id = db.create_task(action, target, params, triggered_by=triggered_by)
+
+    if action == "block_ip":
+        db.add_block_history(
+            ip=str(params.get("block_ip", "")),
+            hours=int(params.get("block_hours", 24)),
+            target=target,
+            reason=str(params.get("reason", "")),
+            task_id=task_id,
+        )
+
+    threading.Thread(target=_execute_task, args=(task_id, action, target, params), daemon=True).start()
+    return task_id
+
+
+def _execute_task(task_id: int, action: str, target: str, params: Dict[str, Any]):
+    workdir: Optional[Path] = None
+    full_output: List[str] = []
+    try:
+        with _RUN_LOCK:
+            if not db.list_hosts():
+                db.append_task_output(task_id, "[错误] 尚未添加任何服务器。\n")
+                db.finish_task(task_id, "failed")
+                return
+
+            workdir = _build_runtime_dir()
+            cmd = ["ansible-playbook", ACTION_PLAYBOOK[action]]
+            if target and target != "all":
+                cmd.extend(["--limit", f"env_{_slug(target[4:])}" if target.startswith("env:") else target])
+
+            extra_vars: Dict[str, Any] = {}
+            if action == "reconcile":
+                extra_vars["fw_force_reload"] = True
+            elif action == "apply" and params.get("fw_force_reload"):
+                extra_vars["fw_force_reload"] = True
+            elif action == "block_ip":
+                extra_vars["block_ip"] = str(params["block_ip"]).strip()
+                extra_vars["block_hours"] = int(params["block_hours"])
+            elif action == "probe_topo":
+                all_hosts = db.list_hosts(include_secret=False)
+                extra_vars["probe_targets"] = [{"name": h["name"], "ip": h["ip"]} for h in all_hosts]
+            if extra_vars:
+                cmd.extend(["-e", json.dumps(extra_vars, ensure_ascii=False)])
+
+            header = f">>> 执行任务 #{task_id} [{action}] 目标: {target}\n>>> 命令: {' '.join(cmd)}\n\n"
+            db.append_task_output(task_id, header)
+            full_output.append(header)
+
+            strict_hk = db.get_all_settings().get("ssh_host_key_checking", "false").lower() == "true"
+            env = os.environ.copy()
+            env["ANSIBLE_HOST_KEY_CHECKING"] = "True" if strict_hk else "False"
+            env["PYTHONUNBUFFERED"] = "1"
+            proc = subprocess.Popen(cmd, cwd=str(workdir), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+            assert proc.stdout is not None
+            buf: List[str] = []
+            for line in proc.stdout:
+                full_output.append(line)
+                buf.append(line)
+                if len(buf) >= 3:
+                    db.append_task_output(task_id, "".join(buf))
+                    buf.clear()
+            if buf:
+                db.append_task_output(task_id, "".join(buf))
+            rc = proc.wait()
+
+            text_out = "".join(full_output)
+            if action == "discover":
+                _extract_discover_summary(text_out)
+            elif action == "audit":
+                _extract_audit_data(text_out)
+            elif action == "probe_topo":
+                found = _extract_probe_data(text_out)
+                db.append_task_output(task_id, f"\n>>> 自探测完成，共提取 {found} 条互通连接记录（请在控制台确认后一键转为策略）\n")
+
+            if rc == 0:
+                db.append_task_output(task_id, "\n>>> 任务执行成功 (exit code 0)\n")
+                db.finish_task(task_id, "success")
+            else:
+                db.append_task_output(task_id, f"\n>>> 任务执行失败 (exit code {rc})\n")
+                db.finish_task(task_id, "failed")
+                if db.get_all_settings().get("alert_enabled") == "true":
+                    send_webhook_alert(f"任务 #{task_id} 执行失败", f"动作: {action}, 目标: {target}, exit code: {rc}")
+    except Exception as exc:
+        db.append_task_output(task_id, f"\n[系统异常] {exc}\n")
+        db.finish_task(task_id, "failed")
+    finally:
+        if workdir and workdir.exists():
+            shutil.rmtree(workdir, ignore_errors=True)

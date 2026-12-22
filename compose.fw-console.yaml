@@ -1,0 +1,21 @@
+services:
+  fw-console:
+    build:
+      context: ./fw-console
+      dockerfile: Dockerfile
+    image: fw-console:local
+    container_name: fw-console
+    restart: unless-stopped
+    network_mode: bridge
+    ports:
+      - "127.0.0.1:3001:8080"
+    volumes:
+      - ./data/fw-console:/app/data
+      - ./ansible-firewall:/app/ansible-firewall:ro
+    environment:
+      TZ: Asia/Shanghai
+      SEMAPHORE_ADMIN: ${SEMAPHORE_ADMIN:-admin}
+      SEMAPHORE_ADMIN_PASSWORD: ${SEMAPHORE_ADMIN_PASSWORD:?set SEMAPHORE_ADMIN_PASSWORD in .env}
+      SEMAPHORE_ACCESS_KEY_ENCRYPTION: ${SEMAPHORE_ACCESS_KEY_ENCRYPTION:?set SEMAPHORE_ACCESS_KEY_ENCRYPTION in .env}
+      FW_DATA_DIR: /app/data
+      FW_ANSIBLE_DIR: /app/ansible-firewall

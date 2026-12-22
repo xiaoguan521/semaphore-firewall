@@ -1,0 +1,99 @@
+---
+# 只读自探测：采集各主机监听端口、当前活跃 ESTABLISHED 连接，
+# 并对其他纳管主机的常用服务端口做轻量只读 TCP 探测（0.4s 超时），帮助自动还原现场网络关系。
+- name: 服务器互通关系自探测（只读）
+  hosts: all
+  become: false
+  gather_facts: false
+  vars:
+    probe_targets: []
+    probe_ports: [22, 80, 443, 3306, 5432, 6379, 5672, 8080, 8443, 9000, 9092, 9100, 9200, 6443, 2379]
+    probe_timeout: 0.4
+  tasks:
+    - name: 执行轻量只读 Python 探测脚本（兼容 Python 3.6+/3.7 麒麟 V10）
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import json, socket, subprocess, sys
+            host = sys.argv[1]
+            targets = json.loads(sys.argv[2])
+            ports = json.loads(sys.argv[3])
+            timeout = float(sys.argv[4])
+
+            target_ips = {t["ip"]: t["name"] for t in targets if t["name"] != host}
+
+            # 1. 被动采集当前活跃连接（零额外发包）
+            active_peers = []
+            try:
+                out = subprocess.check_output(["ss", "-tnH", "state", "established"], text=True, stderr=subprocess.DEVNULL)
+                seen = set()
+                for line in out.splitlines():
+                    parts = line.split()
+                    if len(parts) < 5:
+                        continue
+                    peer = parts[4]
+                    if ":" not in peer:
+                        continue
+                    pip, pport = peer.rsplit(":", 1)
+                    pip = pip.strip("[]")
+                    if pip.startswith("::ffff:"):
+                        pip = pip[7:]
+                    if pip in target_ips and pport.isdigit():
+                        pnum = int(pport)
+                        if pnum < 32768 and (target_ips[pip], pnum) not in seen:
+                            seen.add((target_ips[pip], pnum))
+                            active_peers.append({"dst": target_ips[pip], "proto": "tcp", "port": pnum})
+            except Exception:
+                pass
+
+            # 2. 被动采集本机监听端口
+            listening = []
+            try:
+                out = subprocess.check_output(["ss", "-tlnH"], text=True, stderr=subprocess.DEVNULL)
+                lset = set()
+                for line in out.splitlines():
+                    parts = line.split()
+                    if len(parts) >= 4 and ":" in parts[3]:
+                        p = parts[3].rsplit(":", 1)[1]
+                        if p.isdigit() and int(p) < 32768:
+                            lset.add(int(p))
+                listening = sorted(lset)
+            except Exception:
+                pass
+
+            # 3. 轻量主动探测其他主机常用端口
+            reachable_peers = []
+            for t in targets:
+                if t["name"] == host:
+                    continue
+                tip = t["ip"]
+                for p in ports:
+                    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    s.settimeout(timeout)
+                    try:
+                        if s.connect_ex((tip, int(p))) == 0:
+                            reachable_peers.append({"dst": t["name"], "proto": "tcp", "port": int(p)})
+                    except Exception:
+                        pass
+                    finally:
+                        s.close()
+
+            print("__FW_PROBE__:" + json.dumps({
+                "host": host,
+                "listening": listening,
+                "active_peers": active_peers,
+                "reachable_peers": reachable_peers,
+            }))
+          - "{{ inventory_hostname }}"
+          - "{{ probe_targets | to_json }}"
+          - "{{ probe_ports | to_json }}"
+          - "{{ probe_timeout }}"
+      register: probe_res
+      changed_when: false
+      failed_when: false
+
+    - name: 输出探测结果
+      ansible.builtin.debug:
+        msg: "{{ probe_res.stdout_lines | default([]) }}"

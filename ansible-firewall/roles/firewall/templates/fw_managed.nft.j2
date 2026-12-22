@@ -45,15 +45,16 @@ table inet {{ fw_table }} {
 {%   elif rule.proto != 'any' %}
 {%     set port_match = 'meta l4proto ' ~ rule.proto ~ ' ' %}
 {%   endif %}
+{%   set rule_action = 'drop' if (rule.action | default('allow')) == 'deny' else 'accept' %}
 {%   if 'any' in addrs %}
-        {{ port_match }}accept comment "{{ rule.name }}"
+        {{ port_match }}counter {{ rule_action }} comment "{{ rule.name }}"
 {%   else %}
 {#     逐网段展开而非合并进匿名集合，避免跨地址簿网段重叠时老版本 nft 报 conflicting intervals #}
 {%     for addr in v4 %}
-        ip saddr {{ addr }} {{ port_match }}accept comment "{{ rule.name }}"
+        ip saddr {{ addr }} {{ port_match }}counter {{ rule_action }} comment "{{ rule.name }}"
 {%     endfor %}
 {%     for addr in v6 %}
-        ip6 saddr {{ addr }} {{ port_match }}accept comment "{{ rule.name }}"
+        ip6 saddr {{ addr }} {{ port_match }}counter {{ rule_action }} comment "{{ rule.name }}"
 {%     endfor %}
 {%   endif %}
 {% endfor %}

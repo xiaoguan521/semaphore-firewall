@@ -1,13 +1,33 @@
 ---
-# 审计：收集每台机器当前实际规则和监听端口，只读。
+# 审计（只读）：收集规则表(含命中计数)、DROP拦截日志、监听端口、firewalld/ufw状态与配置哈希
 - name: 防火墙审计（只读）
   hosts: all
   become: true
   gather_facts: false
   tasks:
-    - name: 当前 fw_managed 表
+    - name: 当前 fw_managed 表（含 counter 命中计数）
       ansible.builtin.command: "nft list table inet fw_managed"
       register: fw_current
+      changed_when: false
+      failed_when: false
+
+    - name: 已有防火墙服务（ufw / firewalld）状态
+      ansible.builtin.command: "systemctl is-active firewalld ufw"
+      register: fw_existing_fw
+      changed_when: false
+      failed_when: false
+
+    - name: 配置文件 SHA256（用于漂移比对）
+      ansible.builtin.command: "sha256sum /etc/nftables.d/fw_managed.nft"
+      register: fw_cfg_sha
+      changed_when: false
+      failed_when: false
+
+    - name: 最近 DROP 拦截日志（优先 journalctl，兜底 dmesg）
+      ansible.builtin.shell: >-
+        (journalctl -k -n 120 --no-pager 2>/dev/null || dmesg | tail -n 120)
+        | grep "fw_managed drop:" | tail -n 60 || true
+      register: fw_drop_logs
       changed_when: false
       failed_when: false
 
@@ -15,11 +35,9 @@
       ansible.builtin.command: "ss -tulnp"
       register: fw_listen
       changed_when: false
+      failed_when: false
 
-    - name: 汇总
+    - name: 输出结构化审计结果
       ansible.builtin.debug:
         msg:
-          - "=== {{ inventory_hostname }} fw_managed ==="
-          - "{{ fw_current.stdout_lines | default(['(表不存在，尚未下发)']) }}"
-          - "=== 监听端口 ==="
-          - "{{ fw_listen.stdout_lines }}"
+          - "__FW_AUDIT__:{{ {'host': inventory_hostname, 'table_rc': fw_current.rc, 'table_lines': fw_current.stdout_lines | default([]), 'fw_services': fw_existing_fw.stdout_lines | default([]), 'cfg_sha': (fw_cfg_sha.stdout.split()[0] if fw_cfg_sha.rc == 0 and fw_cfg_sha.stdout else ''), 'drop_logs': fw_drop_logs.stdout_lines | default([]), 'listen': fw_listen.stdout_lines | default([])} | to_json }}"

@@ -1,0 +1,802 @@
+import hashlib
+import hmac
+import os
+import random
+import threading
+import time
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from fastapi import Cookie, Depends, FastAPI, HTTPException, Response
+from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+import db
+import runner
+
+APP_DIR = Path(__file__).parent
+STATIC_DIR = APP_DIR / "static"
+SESSION_SECRET = os.environ.get("FW_SECRET_KEY") or os.environ.get("SEMAPHORE_ACCESS_KEY_ENCRYPTION") or "fw-session-secret"
+
+app = FastAPI(title="防火墙集中管理控制台", docs_url=None, redoc_url=None)
+
+
+def _sign_token(username: str, role: str) -> str:
+    ts = str(int(time.time()))
+    payload = f"{username}:{role}:{ts}"
+    sig = hmac.new(SESSION_SECRET.encode(), payload.encode(), hashlib.sha256).hexdigest()
+    return f"{payload}:{sig}"
+
+
+def _verify_token(token: Optional[str]) -> Optional[Dict[str, str]]:
+    if not token:
+        return None
+    parts = token.split(":")
+    if len(parts) != 4:
+        return None
+    username, role, ts, sig = parts
+    expected = hmac.new(SESSION_SECRET.encode(), f"{username}:{role}:{ts}".encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expected):
+        return None
+    try:
+        if int(time.time()) - int(ts) > 7 * 86400:
+            return None
+    except ValueError:
+        return None
+    u = db.get_user_by_username(username)
+    if not u or not u["enabled"]:
+        return None
+    return {"username": u["username"], "role": u["role"], "display_name": u["display_name"], "allowed_envs": u["allowed_envs"]}
+
+
+def require_auth(fw_session: Optional[str] = Cookie(default=None)) -> Dict[str, Any]:
+    user = _verify_token(fw_session)
+    if not user:
+        raise HTTPException(status_code=401, detail="未登录或登录已过期")
+    return user
+
+
+def require_roles(*allowed: str):
+    def _dep(user: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
+        if user["role"] not in allowed:
+            raise HTTPException(status_code=403, detail=f"当前角色 ({user['role']}) 无权执行此操作")
+        return user
+    return _dep
+
+
+def _env_allowed(user: Dict[str, Any], env_code: str) -> bool:
+    allowed = user.get("allowed_envs") or ["*"]
+    return "*" in allowed or env_code in allowed
+
+
+def _scheduler_loop():
+    while True:
+        try:
+            settings = db.get_all_settings()
+            now_ts = int(time.time())
+            # 1. Daily reconcile
+            if settings.get("schedule_enabled", "false").lower() == "true":
+                now = datetime.now()
+                today = now.strftime("%Y-%m-%d")
+                if (
+                    now.hour == int(settings.get("schedule_hour", "3"))
+                    and now.minute == int(settings.get("schedule_minute", "0"))
+                    and settings.get("last_schedule_date") != today
+                ):
+                    db.set_settings({"last_schedule_date": today})
+                    if db.list_hosts():
+                        runner.start_task("reconcile", target="all", triggered_by="schedule")
+
+            # 2. Periodic read-only audit (collect DROP logs, hit counters & drift)
+            if settings.get("audit_interval_enabled", "false").lower() == "true":
+                interval_min = max(5, int(settings.get("audit_interval_minutes", "15")))
+                last_audit = int(settings.get("last_audit_ts", "0") or 0)
+                if now_ts - last_audit >= interval_min * 60:
+                    db.set_settings({"last_audit_ts": str(now_ts)})
+                    if db.list_hosts():
+                        runner.start_task("audit", target="all", triggered_by="auto-audit")
+        except Exception:
+            pass
+        time.sleep(25)
+
+
+@app.on_event("startup")
+def on_startup():
+    db.init_db()
+    threading.Thread(target=_scheduler_loop, daemon=True).start()
+
+
+# --- Schemas ---
+class LoginReq(BaseModel):
+    username: str
+    password: str
+
+
+class EnvReq(BaseModel):
+    code: str = Field(..., min_length=1, max_length=32)
+    name: str = Field(..., min_length=1, max_length=64)
+    color: str = "#165dff"
+    cidrs: List[str] = Field(default_factory=list)
+    intra_allow_all: bool = False
+    description: str = ""
+
+
+class HostReq(BaseModel):
+    name: str = Field(..., min_length=1, max_length=64)
+    ip: str = Field(..., min_length=1, max_length=128)
+    ssh_port: int = Field(default=22, ge=1, le=65535)
+    ssh_user: str = Field(default="root", min_length=1, max_length=64)
+    auth_type: str = Field(default="password")
+    secret: Optional[str] = None
+    env_code: str = Field(default="prod")
+    tags: List[str] = Field(default_factory=list)
+    notes: str = ""
+
+
+class BatchImportReq(BaseModel):
+    csv_text: str
+    overwrite: bool = True
+
+
+class PolicyReq(BaseModel):
+    priority: Optional[int] = None
+    action: str = Field(default="allow")
+    name: str = Field(..., min_length=1, max_length=80)
+    direction: str = Field(default="oneway")
+    src_type: str
+    src_value: str = ""
+    dst_type: str
+    dst_value: str = ""
+    same_env_only: bool = False
+    proto: str = Field(default="tcp")
+    ports: List[Any] = Field(default_factory=list)
+    enabled: bool = True
+    description: str = ""
+
+
+class ReorderReq(BaseModel):
+    ordered_ids: List[int]
+
+
+class SnapshotReq(BaseModel):
+    label: str = Field(..., min_length=1, max_length=100)
+    summary: str = ""
+
+
+class ChangeReq(BaseModel):
+    title: str = Field(..., min_length=1, max_length=120)
+    description: str = ""
+    target: str = "all"
+
+
+class ReviewReq(BaseModel):
+    review_note: str = ""
+
+
+class TraceReq(BaseModel):
+    src_ip: str
+    dst_ip: str
+    proto: str = "tcp"
+    port: int = 80
+
+
+class ZoneReq(BaseModel):
+    name: str = Field(..., min_length=1, max_length=64)
+    label: str = ""
+    cidrs: List[str] = Field(default_factory=list)
+    description: str = ""
+
+
+class RunTaskReq(BaseModel):
+    action: str
+    target: str = "all"
+    params: Dict[str, Any] = Field(default_factory=dict)
+
+
+class SettingsReq(BaseModel):
+    fw_ssh_port: Optional[int] = None
+    fw_rollback_seconds: Optional[int] = None
+    fw_log_drops: Optional[bool] = None
+    schedule_enabled: Optional[bool] = None
+    schedule_hour: Optional[int] = None
+    schedule_minute: Optional[int] = None
+    alert_enabled: Optional[bool] = None
+    alert_webhook_url: Optional[str] = None
+    require_approval_prod: Optional[bool] = None
+    forbid_self_approve: Optional[bool] = None
+    ssh_host_key_checking: Optional[bool] = None
+    audit_interval_enabled: Optional[bool] = None
+    audit_interval_minutes: Optional[int] = None
+
+
+class PromoteLinksReq(BaseModel):
+    link_ids: List[int]
+
+
+class UserCreateReq(BaseModel):
+    username: str = Field(..., min_length=2, max_length=32)
+    display_name: str = ""
+    password: str = Field(..., min_length=6)
+    role: str = Field(default="viewer")
+    allowed_envs: List[str] = Field(default_factory=lambda: ["*"])
+
+
+class UserUpdateReq(BaseModel):
+    display_name: str = ""
+    role: str = Field(default="viewer")
+    allowed_envs: List[str] = Field(default_factory=lambda: ["*"])
+    enabled: bool = True
+    password: Optional[str] = None
+
+
+# --- Auth ---
+@app.get("/api/ping")
+def ping():
+    return {"ok": True}
+
+
+@app.post("/api/auth/login")
+def login(req: LoginReq, response: Response):
+    u = db.get_user_by_username(req.username.strip())
+    if not u or not u["enabled"] or not db.verify_password(req.password, u["password_hash"]):
+        raise HTTPException(status_code=401, detail="用户名或密码错误（或账号已禁用）")
+    token = _sign_token(u["username"], u["role"])
+    response.set_cookie(key="fw_session", value=token, httponly=True, samesite="lax", max_age=7 * 86400)
+    db.add_audit_log(u["username"], u["role"], "login", "auth", u["username"], "登录控制台")
+    return {"ok": True, "username": u["username"], "role": u["role"], "display_name": u["display_name"]}
+
+
+@app.post("/api/auth/logout")
+def logout(response: Response, fw_session: Optional[str] = Cookie(default=None)):
+    u = _verify_token(fw_session)
+    if u:
+        db.add_audit_log(u["username"], u["role"], "logout", "auth", u["username"], "退出控制台")
+    response.delete_cookie("fw_session")
+    return {"ok": True}
+
+
+@app.get("/api/auth/me")
+def me(user: Dict[str, Any] = Depends(require_auth)):
+    return user
+
+
+# --- Dashboard & Monitoring ---
+@app.get("/api/dashboard")
+def api_dashboard(_: Dict[str, Any] = Depends(require_auth)):
+    hosts = db.list_hosts(include_secret=False)
+    envs = db.list_environments()
+    policies = db.list_policies()
+    analysis = runner.analyze_policies()
+    drops = db.get_drop_stats(hours=24)
+    pending_changes = sum(1 for c in db.list_change_requests(50) if c["status"] == "pending")
+
+    health_counts = {"online": 0, "offline": 0, "drift": 0, "unknown": 0}
+    for h in hosts:
+        st = h.get("health_status", "unknown")
+        health_counts[st] = health_counts.get(st, 0) + 1
+
+    env_summary = []
+    for e in envs:
+        eh = [h for h in hosts if h["env_code"] == e["code"]]
+        env_summary.append({
+            "code": e["code"], "name": e["name"], "color": e["color"],
+            "total": len(eh),
+            "online": sum(1 for h in eh if h.get("health_status") == "online"),
+            "drift": sum(1 for h in eh if h.get("health_status") == "drift"),
+            "offline": sum(1 for h in eh if h.get("health_status") == "offline"),
+        })
+
+    return {
+        "kpi": {
+            "total_hosts": len(hosts),
+            "online_hosts": health_counts["online"],
+            "drift_hosts": health_counts["drift"],
+            "offline_hosts": health_counts["offline"],
+            "total_policies": len(policies),
+            "deny_policies": sum(1 for p in policies if p.get("action") == "deny"),
+            "conflict_count": analysis["counts"]["conflict"] + analysis["counts"]["duplicate"],
+            "orphan_count": analysis["counts"]["orphan"],
+            "zombie_count": analysis["counts"]["zombie"],
+            "pending_changes": pending_changes,
+            "drops_24h": drops["total"],
+        },
+        "health_counts": health_counts,
+        "env_summary": env_summary,
+        "drops": drops,
+        "analysis_counts": analysis["counts"],
+        "drift_list": [h for h in hosts if h.get("health_status") in ("drift", "offline")][:20],
+    }
+
+
+@app.post("/api/dashboard/seed-demo")
+def api_seed_demo(user: Dict[str, Any] = Depends(require_roles("admin", "operator"))):
+    hosts = db.list_hosts(include_secret=False)
+    if not hosts:
+        raise HTTPException(status_code=400, detail="请先添加服务器")
+    now = int(time.time())
+    # Generate sample DROP logs
+    bad_ips = ["45.148.10.22", "185.220.101.5", "103.85.24.19", "10.30.1.21", "10.20.1.31", "194.26.135.8", "91.240.118.172"]
+    bad_ports = [(22, "tcp"), (3306, "tcp"), (6379, "tcp"), (2379, "tcp"), (8080, "tcp"), (445, "tcp"), (1433, "tcp")]
+    logs = []
+    for _ in range(42):
+        h = random.choice(hosts)
+        p, proto = random.choice(bad_ports)
+        logs.append({
+            "host_name": h["name"],
+            "src_ip": random.choice(bad_ips),
+            "dst_ip": h["ip"],
+            "dst_port": p,
+            "proto": proto,
+            "reason": "cross_env_isolation" if random.random() < 0.35 else "default_drop",
+            "created_at": now - random.randint(60, 72000),
+        })
+    db.add_drop_logs(logs)
+
+    # Simulate hit counts on policies (leave 1-2 at 0 to demonstrate zombie rule detection)
+    policies = db.list_policies()
+    hits = {}
+    for idx, p in enumerate(policies):
+        hits[p["id"]] = 0 if idx == len(policies) - 1 else random.randint(12, 8500)
+    db.update_policy_hits(hits)
+
+    # Mark health states (mostly online, 1 drift, 1 offline for dashboard showcase)
+    for idx, h in enumerate(hosts):
+        if idx == 2:
+            db.update_host_health(h["name"], "drift", "检测到表 inet fw_managed 被人工修改，建议执行纠偏重载")
+        elif idx == 17:
+            db.update_host_health(h["name"], "offline", "演示状态：SSH 心跳超时")
+        else:
+            db.update_host_health(h["name"], "online", "", "Kylin Linux Advanced Server V10 | nftables v0.9.6")
+
+    db.add_audit_log(user["username"], user["role"], "seed_demo", "dashboard", "", "生成演示监控数据（拦截日志/命中计数/健康状态）")
+    return {"ok": True}
+
+
+@app.post("/api/alerts/test")
+def api_test_alert(user: Dict[str, Any] = Depends(require_roles("admin"))):
+    ok = runner.send_webhook_alert("测试告警", f"由 {user['username']} 手动触发，Webhook 告警通道验证。")
+    if not ok:
+        raise HTTPException(status_code=400, detail="发送失败，请检查 alert_webhook_url 是否填写正确且可达")
+    return {"ok": True}
+
+
+# --- Environments ---
+@app.get("/api/environments")
+def api_list_envs(user: Dict[str, Any] = Depends(require_auth)):
+    items = [e for e in db.list_environments() if _env_allowed(user, e["code"])]
+    return {"items": items}
+
+
+@app.post("/api/environments")
+def api_upsert_env(req: EnvReq, user: Dict[str, Any] = Depends(require_roles("admin", "operator"))):
+    db.upsert_environment(req.code, req.name, req.color, req.cidrs, req.intra_allow_all, req.description)
+    db.add_audit_log(user["username"], user["role"], "upsert_env", "environment", req.code, f"保存环境 {req.name}", after_obj=req.model_dump())
+    return {"ok": True}
+
+
+@app.delete("/api/environments/{code}")
+def api_delete_env(code: str, user: Dict[str, Any] = Depends(require_roles("admin"))):
+    try:
+        db.delete_environment(code)
+        db.add_audit_log(user["username"], user["role"], "delete_env", "environment", code, f"删除环境 {code}")
+        return {"ok": True}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+# --- Hosts ---
+@app.get("/api/hosts")
+def api_list_hosts(user: Dict[str, Any] = Depends(require_auth)):
+    items = [h for h in db.list_hosts(include_secret=False) if _env_allowed(user, h["env_code"])]
+    return {"items": items}
+
+
+@app.post("/api/hosts")
+def api_create_host(req: HostReq, user: Dict[str, Any] = Depends(require_roles("admin", "operator"))):
+    try:
+        hid = db.upsert_host(req.model_dump())
+        safe_after = {k: v for k, v in req.model_dump().items() if k != "secret"}
+        db.add_audit_log(user["username"], user["role"], "create_host", "host", str(hid), f"新增主机 {req.name} ({req.ip})", after_obj=safe_after)
+        return {"id": hid}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"保存失败（主机名不能重复）: {exc}")
+
+
+@app.put("/api/hosts/{host_id}")
+def api_update_host(host_id: int, req: HostReq, user: Dict[str, Any] = Depends(require_roles("admin", "operator"))):
+    before = db.get_host(host_id)
+    if not before:
+        raise HTTPException(status_code=404, detail="主机不存在")
+    try:
+        db.upsert_host(req.model_dump(), host_id=host_id)
+        safe_after = {k: v for k, v in req.model_dump().items() if k != "secret"}
+        db.add_audit_log(user["username"], user["role"], "update_host", "host", str(host_id), f"修改主机 {req.name}", before_obj=before, after_obj=safe_after)
+        return {"ok": True}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"更新失败: {exc}")
+
+
+@app.delete("/api/hosts/{host_id}")
+def api_delete_host(host_id: int, user: Dict[str, Any] = Depends(require_roles("admin"))):
+    before = db.get_host(host_id)
+    db.delete_host(host_id)
+    db.add_audit_log(user["username"], user["role"], "delete_host", "host", str(host_id), f"删除主机 {before['name'] if before else host_id}", before_obj=before)
+    return {"ok": True}
+
+
+@app.get("/api/hosts/template")
+def api_hosts_template(_: Dict[str, Any] = Depends(require_auth)):
+    content = (
+        "\ufeff主机名,IP地址,SSH端口,用户名,认证方式,密码或私钥,所属环境,业务标签(分号分隔),备注\n"
+        "prod-web-01,10.10.1.11,22,root,password,YourPass123,prod,web,生产Web节点\n"
+        "prod-db-01,10.10.1.21,22,root,password,YourPass123,prod,db,生产数据库\n"
+        "qa-app-01,10.20.1.11,22,root,password,YourPass123,qa,web,质检环境节点\n"
+        "test-app-01,10.30.1.11,22,root,password,YourPass123,test,web,测试环境节点\n"
+        "infra-harbor,10.99.1.10,22,root,password,YourPass123,infra,harbor,公共镜像仓库\n"
+        "infra-jenkins,10.99.1.11,22,root,password,YourPass123,infra,jenkins,公共CI/CD发布机\n"
+    )
+    return PlainTextResponse(content=content, media_type="text/csv; charset=utf-8",
+                             headers={"Content-Disposition": 'attachment; filename="hosts-template.csv"'})
+
+
+@app.get("/api/hosts/export")
+def api_hosts_export(include_secret: bool = False, user: Dict[str, Any] = Depends(require_auth)):
+    content = db.export_hosts_csv(include_secret=include_secret and user["role"] == "admin")
+    db.add_audit_log(user["username"], user["role"], "export_hosts", "host", "csv", "导出服务器清单 CSV")
+    return PlainTextResponse(content=content, media_type="text/csv; charset=utf-8",
+                             headers={"Content-Disposition": 'attachment; filename="hosts-export.csv"'})
+
+
+@app.post("/api/hosts/import")
+def api_hosts_import(req: BatchImportReq, user: Dict[str, Any] = Depends(require_roles("admin", "operator"))):
+    res = db.batch_import_hosts_csv(req.csv_text, overwrite=req.overwrite)
+    db.add_audit_log(user["username"], user["role"], "import_hosts", "host", "csv", f"批量导入: 新增{res['created']} 更新{res['updated']} 跳过{res['skipped']}")
+    return res
+
+
+# --- Policies, Reorder & Conflict Analysis ---
+@app.get("/api/policies")
+def api_list_policies(_: Dict[str, Any] = Depends(require_auth)):
+    return {"items": db.list_policies()}
+
+
+@app.get("/api/policies/analyze")
+def api_analyze_policies(_: Dict[str, Any] = Depends(require_auth)):
+    return runner.analyze_policies()
+
+
+@app.post("/api/policies/reorder")
+def api_reorder_policies(req: ReorderReq, user: Dict[str, Any] = Depends(require_roles("admin", "operator"))):
+    db.reorder_policies(req.ordered_ids)
+    db.add_audit_log(user["username"], user["role"], "reorder_policies", "policy", "batch", f"调整策略优先级顺序 ({len(req.ordered_ids)} 条)")
+    return {"ok": True}
+
+
+@app.post("/api/policies")
+def api_create_policy(req: PolicyReq, user: Dict[str, Any] = Depends(require_roles("admin", "operator"))):
+    pid = db.upsert_policy(req.model_dump())
+    db.add_audit_log(user["username"], user["role"], "create_policy", "policy", str(pid), f"新增策略 {req.name} ({req.action})", after_obj=req.model_dump())
+    return {"id": pid}
+
+
+@app.put("/api/policies/{policy_id}")
+def api_update_policy(policy_id: int, req: PolicyReq, user: Dict[str, Any] = Depends(require_roles("admin", "operator"))):
+    before = db.get_policy(policy_id)
+    db.upsert_policy(req.model_dump(), policy_id=policy_id)
+    db.add_audit_log(user["username"], user["role"], "update_policy", "policy", str(policy_id), f"修改策略 {req.name}", before_obj=before, after_obj=req.model_dump())
+    return {"ok": True}
+
+
+@app.delete("/api/policies/{policy_id}")
+def api_delete_policy(policy_id: int, user: Dict[str, Any] = Depends(require_roles("admin", "operator"))):
+    before = db.get_policy(policy_id)
+    db.delete_policy(policy_id)
+    db.add_audit_log(user["username"], user["role"], "delete_policy", "policy", str(policy_id), f"删除策略 {before['name'] if before else policy_id}", before_obj=before)
+    return {"ok": True}
+
+
+@app.get("/api/matrix")
+def api_matrix(user: Dict[str, Any] = Depends(require_auth)):
+    plan = runner.compile_firewall_plan()
+    allowed_envs = user.get("allowed_envs") or ["*"]
+    if "*" in allowed_envs:
+        return {
+            "envs": plan["envs"],
+            "matrix": plan["matrix"],
+            "host_preview": plan["host_preview"],
+            "topology": plan["topology"],
+        }
+    envs_f = [e for e in plan["envs"] if e["code"] in allowed_envs]
+    nodes_f = [n for n in plan["topology"]["nodes"] if n["env_code"] in allowed_envs]
+    node_ids = {n["id"] for n in nodes_f}
+    edges_f = [e for e in plan["topology"]["edges"] if e["src"] in node_ids or e["dst"] in node_ids]
+    hp_f = {k: v for k, v in plan["host_preview"].items() if k in node_ids}
+    return {
+        "envs": envs_f,
+        "matrix": plan["matrix"],
+        "host_preview": hp_f,
+        "topology": {"envs": envs_f, "nodes": nodes_f, "edges": edges_f},
+    }
+
+
+# --- Packet Tracer ---
+@app.post("/api/trace")
+def api_trace(req: TraceReq, _: Dict[str, Any] = Depends(require_auth)):
+    return runner.trace_packet(req.src_ip, req.dst_ip, req.proto, req.port)
+
+
+# --- Snapshots & Diff & Rollback ---
+@app.get("/api/snapshots")
+def api_list_snapshots(_: Dict[str, Any] = Depends(require_auth)):
+    return {"items": db.list_snapshots()}
+
+
+@app.post("/api/snapshots")
+def api_create_snapshot(req: SnapshotReq, user: Dict[str, Any] = Depends(require_roles("admin", "operator"))):
+    sid = db.create_snapshot(req.label, user["username"], req.summary)
+    db.add_audit_log(user["username"], user["role"], "create_snapshot", "snapshot", str(sid), f"创建快照 {req.label}")
+    return {"id": sid}
+
+
+@app.get("/api/snapshots/diff")
+def api_diff_snapshots(a: int, b: str = "current", _: Dict[str, Any] = Depends(require_auth)):
+    sa = db.get_snapshot(a)
+    if not sa:
+        raise HTTPException(status_code=404, detail="源快照不存在")
+    if b == "current":
+        sb_data = db.export_config_state()
+        sb_label = "当前生效草稿"
+    else:
+        sb = db.get_snapshot(int(b))
+        if not sb:
+            raise HTTPException(status_code=404, detail="目标快照不存在")
+        sb_data = sb["data"]
+        sb_label = sb["label"]
+    return {"a_label": sa["label"], "b_label": sb_label, "diff": db.diff_states(sa["data"], sb_data)}
+
+
+@app.post("/api/snapshots/{snapshot_id}/rollback")
+def api_rollback_snapshot(snapshot_id: int, user: Dict[str, Any] = Depends(require_roles("admin"))):
+    snap = db.get_snapshot(snapshot_id)
+    if not snap:
+        raise HTTPException(status_code=404, detail="快照不存在")
+    db.create_snapshot(f"回滚前自动备份（回滚至 #{snapshot_id}）", user["username"])
+    db.restore_snapshot(snapshot_id)
+    db.add_audit_log(user["username"], user["role"], "rollback_snapshot", "snapshot", str(snapshot_id), f"回滚配置至快照 #{snapshot_id} ({snap['label']})")
+    return {"ok": True}
+
+
+# --- Change Requests (Approval Workflow) ---
+@app.get("/api/changes")
+def api_list_changes(_: Dict[str, Any] = Depends(require_auth)):
+    return {"items": db.list_change_requests()}
+
+
+@app.post("/api/changes")
+def api_create_change(req: ChangeReq, user: Dict[str, Any] = Depends(require_roles("admin", "operator"))):
+    snaps = db.list_snapshots(1)
+    if snaps:
+        last_snap = db.get_snapshot(snaps[0]["id"])
+        diff_summary = db.diff_states(last_snap["data"], db.export_config_state()) if last_snap else {}
+    else:
+        diff_summary = {"added": db.list_policies(), "removed": [], "modified": []}
+    cid = db.create_change_request(req.title, req.description, req.target, user["username"], diff_summary)
+    db.add_audit_log(user["username"], user["role"], "submit_change", "change", str(cid), f"提交变更申请：{req.title}")
+    return {"id": cid}
+
+
+@app.post("/api/changes/{cr_id}/approve")
+def api_approve_change(cr_id: int, req: ReviewReq, user: Dict[str, Any] = Depends(require_roles("admin"))):
+    cr = db.get_change_request(cr_id)
+    if not cr or cr["status"] != "pending":
+        raise HTTPException(status_code=400, detail="变更单不存在或状态不可审批")
+    if db.get_all_settings().get("forbid_self_approve", "false").lower() == "true" and cr["created_by"] == user["username"]:
+        raise HTTPException(status_code=403, detail="已开启「禁止自提自批」，请由另一位管理员复核审批")
+    db.update_change_status(cr_id, "approved", user["username"], req.review_note)
+    db.add_audit_log(user["username"], user["role"], "approve_change", "change", str(cr_id), f"审批通过变更单 #{cr_id}: {cr['title']}")
+    return {"ok": True}
+
+
+@app.post("/api/changes/{cr_id}/reject")
+def api_reject_change(cr_id: int, req: ReviewReq, user: Dict[str, Any] = Depends(require_roles("admin"))):
+    cr = db.get_change_request(cr_id)
+    if not cr or cr["status"] != "pending":
+        raise HTTPException(status_code=400, detail="变更单不存在或状态不可驳回")
+    db.update_change_status(cr_id, "rejected", user["username"], req.review_note)
+    db.add_audit_log(user["username"], user["role"], "reject_change", "change", str(cr_id), f"驳回变更单 #{cr_id}: {req.review_note}")
+    return {"ok": True}
+
+
+@app.post("/api/changes/{cr_id}/apply")
+def api_apply_change(cr_id: int, user: Dict[str, Any] = Depends(require_roles("admin"))):
+    cr = db.get_change_request(cr_id)
+    if not cr or cr["status"] != "approved":
+        raise HTTPException(status_code=400, detail="请先审批通过后再下发执行")
+    db.create_snapshot(f"变更 #{cr_id} 下发快照：{cr['title']}", user["username"])
+    tid = runner.start_task("apply", target=cr["target"], triggered_by=f"change:{cr_id}")
+    db.update_change_status(cr_id, "applied", applied_task_id=tid)
+    db.add_audit_log(user["username"], user["role"], "apply_change", "change", str(cr_id), f"执行已审批变更 #{cr_id}，任务 #{tid}")
+    return {"task_id": tid}
+
+
+# --- External Zones ---
+@app.get("/api/zones")
+def api_list_zones(_: Dict[str, Any] = Depends(require_auth)):
+    return {"items": db.list_zones()}
+
+
+@app.post("/api/zones")
+def api_upsert_zone(req: ZoneReq, user: Dict[str, Any] = Depends(require_roles("admin", "operator"))):
+    db.upsert_zone(req.name, req.label, req.cidrs, req.description)
+    db.add_audit_log(user["username"], user["role"], "upsert_zone", "zone", req.name, f"保存外部地址簿 {req.name}", after_obj=req.model_dump())
+    return {"ok": True}
+
+
+@app.delete("/api/zones/{name}")
+def api_delete_zone(name: str, user: Dict[str, Any] = Depends(require_roles("admin"))):
+    if name == "mgmt_net":
+        raise HTTPException(status_code=400, detail="mgmt_net 为必选管理网段，不可删除")
+    db.delete_zone(name)
+    db.add_audit_log(user["username"], user["role"], "delete_zone", "zone", name, f"删除外部地址簿 {name}")
+    return {"ok": True}
+
+
+@app.get("/api/my-ip")
+def api_my_ip(_: Dict[str, Any] = Depends(require_auth)):
+    for url in ("https://ifconfig.me/ip", "https://api.ipify.org"):
+        try:
+            with urllib.request.urlopen(url, timeout=4) as r:
+                ip = r.read().decode().strip()
+                if ip:
+                    return {"ip": ip}
+        except Exception:
+            continue
+    return {"ip": ""}
+
+
+# --- Tasks & Block IP ---
+@app.post("/api/tasks/run")
+def api_run_task(req: RunTaskReq, user: Dict[str, Any] = Depends(require_auth)):
+    if req.action in ("apply", "reconcile", "block_ip") and user["role"] not in ("admin", "operator"):
+        raise HTTPException(status_code=403, detail="当前角色无权执行下发或封禁操作")
+    # Check env-level RBAC permission
+    if req.target.startswith("env:") and not _env_allowed(user, req.target[4:]):
+        raise HTTPException(status_code=403, detail=f"当前账号无权操作环境 {req.target[4:]}")
+    if req.target != "all" and not req.target.startswith("env:"):
+        h = next((x for x in db.list_hosts() if x["name"] == req.target), None)
+        if h and not _env_allowed(user, h["env_code"]):
+            raise HTTPException(status_code=403, detail=f"当前账号无权操作环境 {h['env_code']} 的主机 {req.target}")
+    # Production approval gate
+    settings = db.get_all_settings()
+    if req.action == "apply" and settings.get("require_approval_prod", "false").lower() == "true":
+        hits_prod = (
+            req.target == "all"
+            or req.target == "env:prod"
+            or any(h["name"] == req.target and h["env_code"] == "prod" for h in db.list_hosts())
+        )
+        if hits_prod:
+            raise HTTPException(
+                status_code=403,
+                detail="已开启「生产环境强制审批」，请到「变更审批与快照」提交变更单，审批通过后再由变更单下发。",
+            )
+    try:
+        if req.action == "apply":
+            db.create_snapshot(f"下发前自动快照（{req.target}）", user["username"])
+        tid = runner.start_task(req.action, target=req.target, params=req.params, triggered_by=user["username"])
+        db.add_audit_log(user["username"], user["role"], f"run_{req.action}", "task", str(tid), f"触发任务 {req.action} 目标 {req.target}")
+        return {"task_id": tid}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+# --- Discovered Links (Auto-Probe) ---
+@app.get("/api/discovered-links")
+def api_list_discovered_links(_: Dict[str, Any] = Depends(require_auth)):
+    return {"items": db.list_discovered_links()}
+
+
+@app.post("/api/discovered-links/promote")
+def api_promote_discovered_links(req: PromoteLinksReq, user: Dict[str, Any] = Depends(require_roles("admin", "operator"))):
+    count = db.promote_discovered_links(req.link_ids)
+    db.add_audit_log(user["username"], user["role"], "promote_links", "policy", "batch", f"将 {len(req.link_ids)} 条自探测连接转为 {count} 条放行策略")
+    return {"created_policies": count}
+
+
+@app.post("/api/discovered-links/clear")
+def api_clear_discovered_links(user: Dict[str, Any] = Depends(require_roles("admin", "operator"))):
+    db.clear_discovered_links()
+    db.add_audit_log(user["username"], user["role"], "clear_links", "discovered_links", "all", "清空自探测记录")
+    return {"ok": True}
+
+
+@app.get("/api/tasks")
+def api_list_tasks(limit: int = 50, _: Dict[str, Any] = Depends(require_auth)):
+    return {"items": db.list_tasks(limit=min(limit, 200))}
+
+
+@app.get("/api/tasks/{task_id}")
+def api_get_task(task_id: int, _: Dict[str, Any] = Depends(require_auth)):
+    t = db.get_task(task_id)
+    if not t:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return t
+
+
+@app.get("/api/block-history")
+def api_block_history(_: Dict[str, Any] = Depends(require_auth)):
+    return {"items": db.list_block_history()}
+
+
+# --- Users (RBAC) & Audit Logs ---
+@app.get("/api/users")
+def api_list_users(_: Dict[str, Any] = Depends(require_roles("admin", "auditor"))):
+    return {"items": db.list_users()}
+
+
+@app.post("/api/users")
+def api_create_user(req: UserCreateReq, user: Dict[str, Any] = Depends(require_roles("admin"))):
+    if req.role not in ("admin", "operator", "viewer", "auditor"):
+        raise HTTPException(status_code=400, detail="非法角色")
+    try:
+        uid = db.create_user(req.username, req.display_name, req.password, req.role, req.allowed_envs)
+        db.add_audit_log(user["username"], user["role"], "create_user", "user", str(uid), f"创建用户 {req.username} (角色: {req.role})")
+        return {"id": uid}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"创建失败: {exc}")
+
+
+@app.put("/api/users/{user_id}")
+def api_update_user(user_id: int, req: UserUpdateReq, user: Dict[str, Any] = Depends(require_roles("admin"))):
+    db.update_user(user_id, req.display_name, req.role, req.allowed_envs, req.enabled, req.password)
+    db.add_audit_log(user["username"], user["role"], "update_user", "user", str(user_id), f"更新用户 #{user_id} 角色={req.role} 启用={req.enabled}")
+    return {"ok": True}
+
+
+@app.delete("/api/users/{user_id}")
+def api_delete_user(user_id: int, user: Dict[str, Any] = Depends(require_roles("admin"))):
+    db.delete_user(user_id)
+    db.add_audit_log(user["username"], user["role"], "delete_user", "user", str(user_id), f"删除用户 #{user_id}")
+    return {"ok": True}
+
+
+@app.get("/api/audit-logs")
+def api_audit_logs(limit: int = 100, _: Dict[str, Any] = Depends(require_roles("admin", "auditor"))):
+    return {"items": db.list_audit_logs(limit=min(limit, 300))}
+
+
+# --- Settings ---
+@app.get("/api/settings")
+def api_get_settings(_: Dict[str, Any] = Depends(require_auth)):
+    return db.get_all_settings()
+
+
+@app.put("/api/settings")
+def api_update_settings(req: SettingsReq, user: Dict[str, Any] = Depends(require_roles("admin"))):
+    updates: Dict[str, str] = {}
+    if req.fw_ssh_port is not None: updates["fw_ssh_port"] = str(req.fw_ssh_port)
+    if req.fw_rollback_seconds is not None: updates["fw_rollback_seconds"] = str(req.fw_rollback_seconds)
+    if req.fw_log_drops is not None: updates["fw_log_drops"] = "true" if req.fw_log_drops else "false"
+    if req.schedule_enabled is not None: updates["schedule_enabled"] = "true" if req.schedule_enabled else "false"
+    if req.schedule_hour is not None: updates["schedule_hour"] = str(req.schedule_hour)
+    if req.schedule_minute is not None: updates["schedule_minute"] = str(req.schedule_minute)
+    if req.alert_enabled is not None: updates["alert_enabled"] = "true" if req.alert_enabled else "false"
+    if req.alert_webhook_url is not None: updates["alert_webhook_url"] = req.alert_webhook_url.strip()
+    if req.require_approval_prod is not None: updates["require_approval_prod"] = "true" if req.require_approval_prod else "false"
+    if req.forbid_self_approve is not None: updates["forbid_self_approve"] = "true" if req.forbid_self_approve else "false"
+    if req.ssh_host_key_checking is not None: updates["ssh_host_key_checking"] = "true" if req.ssh_host_key_checking else "false"
+    if req.audit_interval_enabled is not None: updates["audit_interval_enabled"] = "true" if req.audit_interval_enabled else "false"
+    if req.audit_interval_minutes is not None: updates["audit_interval_minutes"] = str(max(5, req.audit_interval_minutes))
+    db.set_settings(updates)
+    db.add_audit_log(user["username"], user["role"], "update_settings", "settings", "global", "更新系统/告警/定时设置", after_obj=updates)
+    return {"ok": True}
+
+
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+@app.get("/")
+def index():
+    return FileResponse(str(STATIC_DIR / "index.html"))

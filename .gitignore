@@ -8,3 +8,5 @@ ansible-firewall/inventory/hosts.ini
 fwops_key
 fwops_key.pub
 *.retry
+compose.override.yaml
+dist/
