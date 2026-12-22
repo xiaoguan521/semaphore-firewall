@@ -141,3 +141,93 @@ jobs:
         run: |
           ansible-playbook -i /tmp/ci_inventory.ini playbooks/discover.yml -e ansible_become=true
           ansible-playbook -i /tmp/ci_inventory.ini playbooks/audit.yml -e ansible_become=true
+
+      - name: Real apply, block-ip, and force-reload verification
+        run: |
+          set -euo pipefail
+          # 1. 真实首次下发 apply.yml（缩短回滚时间到 15s）
+          ansible-playbook -i /tmp/ci_inventory.ini playbooks/apply.yml \
+            -e ansible_become=true \
+            -e fw_rollback_seconds=15 \
+            -e '{"fw_host_rules":[{"name":"ci-good-marker","proto":"tcp","ports":[18080],"sources":["mgmt_net"]}]}'
+
+          echo "=== 验证表、配置文件、systemd 服务与回滚定时器状态 ==="
+          sudo nft list table inet fw_managed | grep -q "ci-good-marker"
+          sudo test -f /etc/nftables.d/fw_managed.nft
+          sudo systemctl is-enabled fw-managed.service | grep -q "enabled"
+          if sudo systemctl is-active --quiet fw-rollback.timer; then
+            echo "ERROR: fw-rollback.timer should be stopped after apply"
+            exit 1
+          fi
+          echo "OK: 首次下发成功，表/配置/开机服务已就绪且回滚定时器已取消"
+
+          # 2. 真实 block-ip.yml（IPv4 & IPv6）
+          ansible-playbook -i /tmp/ci_inventory.ini playbooks/block-ip.yml \
+            -e ansible_become=true -e "block_ip=198.51.100.10" -e "block_hours=1"
+          ansible-playbook -i /tmp/ci_inventory.ini playbooks/block-ip.yml \
+            -e ansible_become=true -e "block_ip=2001:db8::10" -e "block_hours=1"
+          sudo nft list set inet fw_managed blocklist4 | grep -q "198.51.100.10"
+          sudo nft list set inet fw_managed blocklist6 | grep -q "2001:db8::10"
+          echo "OK: IPv4/IPv6 临时封禁集合生效"
+
+          # 3. 真实每日纠偏 fw_force_reload=true（删表后应自动重建，并清掉临时封禁）
+          sudo nft delete table inet fw_managed
+          ansible-playbook -i /tmp/ci_inventory.ini playbooks/apply.yml \
+            -e ansible_become=true \
+            -e fw_force_reload=true \
+            -e fw_rollback_seconds=15 \
+            -e '{"fw_host_rules":[{"name":"ci-good-marker","proto":"tcp","ports":[18080],"sources":["mgmt_net"]}]}'
+          sudo nft list table inet fw_managed | grep -q "ci-good-marker"
+          if sudo nft list set inet fw_managed blocklist4 | grep -q "198.51.100.10"; then
+            echo "ERROR: blocklist4 should be cleared after force reload"
+            exit 1
+          fi
+          echo "OK: 纠偏重建表并清空临时封禁集合成功"
+
+      - name: Real rollback verification (with backup & without backup)
+        run: |
+          set -euo pipefail
+          NFT_BIN="$(command -v nft)"
+          FW_CFG="/etc/nftables.d/fw_managed.nft"
+          FW_BAK="/etc/nftables.d/fw_managed.nft.bak"
+          FW_TABLE="fw_managed"
+
+          # 场景 A：有备份（模拟二次下发失败未取消定时器）
+          sudo cp "$FW_CFG" "$FW_BAK"
+          sudo systemd-run --on-active=3s --unit=fw-rollback --collect \
+            /bin/sh -c "if [ -f $FW_BAK ]; then cp $FW_BAK $FW_CFG && $NFT_BIN -f $FW_CFG; else $NFT_BIN delete table inet $FW_TABLE; rm -f $FW_CFG; fi"
+          sudo sed -i 's/ci-good-marker/ci-bad-marker/g' "$FW_CFG"
+          sudo "$NFT_BIN" -f "$FW_CFG"
+          sudo nft list table inet fw_managed | grep -q "ci-bad-marker"
+          echo "已加载坏配置 ci-bad-marker，等待定时回滚..."
+          sleep 6
+          sudo nft list table inet fw_managed | grep -q "ci-good-marker"
+          sudo grep -q "ci-good-marker" "$FW_CFG"
+          echo "OK: 场景 A（有备份）定时回滚同时恢复了内核规则表和配置文件"
+
+          # 场景 B：无备份（模拟首次下发失败未取消定时器）
+          sudo rm -f "$FW_BAK"
+          sudo systemctl stop fw-rollback.timer fw-rollback.service 2>/dev/null || true
+          sudo systemctl reset-failed fw-rollback.timer fw-rollback.service 2>/dev/null || true
+          sudo systemd-run --on-active=3s --unit=fw-rollback --collect \
+            /bin/sh -c "if [ -f $FW_BAK ]; then cp $FW_BAK $FW_CFG && $NFT_BIN -f $FW_CFG; else $NFT_BIN delete table inet $FW_TABLE; rm -f $FW_CFG; fi"
+          sleep 6
+          if sudo nft list table inet fw_managed >/dev/null 2>&1; then
+            echo "ERROR: fw_managed table should be deleted on first-time rollback"
+            exit 1
+          fi
+          if sudo test -f "$FW_CFG"; then
+            echo "ERROR: $FW_CFG should be deleted on first-time rollback"
+            exit 1
+          fi
+          echo "OK: 场景 B（无备份）定时回滚已删除表和配置文件"
+
+      - name: Cleanup test firewall artifacts
+        if: always()
+        run: |
+          sudo systemctl stop fw-rollback.timer fw-rollback.service 2>/dev/null || true
+          sudo systemctl reset-failed fw-rollback.timer fw-rollback.service 2>/dev/null || true
+          sudo systemctl disable fw-managed.service 2>/dev/null || true
+          sudo rm -f /etc/systemd/system/fw-managed.service /etc/nftables.d/fw_managed.nft /etc/nftables.d/fw_managed.nft.bak
+          sudo nft delete table inet fw_managed 2>/dev/null || true
+
