@@ -231,3 +231,196 @@ jobs:
           sudo rm -f /etc/systemd/system/fw-managed.service /etc/nftables.d/fw_managed.nft /etc/nftables.d/fw_managed.nft.bak
           sudo nft delete table inet fw_managed 2>/dev/null || true
 
+  e2e-ssh-rollback:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ansible-firewall
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install ansible-core
+        run: |
+          python3 -m pip install --upgrade --break-system-packages ansible-core
+
+      - name: Build and start systemd+sshd target container
+        run: |
+          set -euo pipefail
+          ssh-keygen -t ed25519 -f /tmp/e2e_key -N "" -C "ci-e2e"
+          chmod 600 /tmp/e2e_key
+
+          mkdir -p /tmp/e2e-target
+          cat > /tmp/e2e-target/Dockerfile <<'EOF'
+          FROM ubuntu:24.04
+          ENV DEBIAN_FRONTEND=noninteractive
+          RUN apt-get update && apt-get install -y \
+              systemd systemd-sysv openssh-server python3 sudo nftables iproute2 \
+              && apt-get clean && rm -rf /var/lib/apt/lists/*
+          RUN mkdir -p /run/sshd \
+              && useradd -m -s /bin/bash fwops \
+              && echo 'fwops ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/fwops \
+              && chmod 440 /etc/sudoers.d/fwops
+          RUN systemctl enable ssh
+          STOPSIGNAL SIGRTMIN+3
+          CMD ["/sbin/init"]
+          EOF
+
+          docker build -t fw-e2e-target /tmp/e2e-target
+          docker network create --subnet=172.28.0.0/24 --gateway=172.28.0.1 fw-e2e-net
+          docker run -d --name fw-target \
+            --privileged --cgroupns=host \
+            --network fw-e2e-net --ip 172.28.0.10 \
+            -v /sys/fs/cgroup:/sys/fs/cgroup:rw \
+            fw-e2e-target
+
+          # 注入 SSH 公钥
+          docker exec fw-target install -d -m 700 -o fwops -g fwops /home/fwops/.ssh
+          docker cp /tmp/e2e_key.pub fw-target:/home/fwops/.ssh/authorized_keys
+          docker exec fw-target bash -c "chown fwops:fwops /home/fwops/.ssh/authorized_keys && chmod 600 /home/fwops/.ssh/authorized_keys"
+
+          # 等待 sshd 就绪
+          for i in $(seq 1 30); do
+            if ssh -i /tmp/e2e_key -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=2 fwops@172.28.0.10 "echo ssh-ready" 2>/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          ssh -i /tmp/e2e_key -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null fwops@172.28.0.10 "sudo systemctl is-system-running || true"
+
+          # 启动两个测试端口：8080（放行）和 9090（不放行）
+          docker exec -d fw-target python3 -m http.server 8080
+          docker exec -d fw-target python3 -m http.server 9090
+          sleep 1
+
+          # 生成带 ControlMaster 复用的 SSH inventory（模拟真实复用连接场景）
+          cat > /tmp/e2e_inventory.ini <<'EOF'
+          [web]
+          fw-target ansible_host=172.28.0.10 ansible_user=fwops ansible_port=22 ansible_ssh_private_key_file=/tmp/e2e_key ansible_ssh_common_args="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ControlMaster=auto -o ControlPersist=60s -o ControlPath=/tmp/ansible-cm-%r@%h:%p"
+          EOF
+
+          cat > /tmp/e2e_vars_good.yml <<'EOF'
+          fw_zones:
+            mgmt_net:
+              - 172.28.0.1/32
+            app_net:
+              - 10.0.0.0/16
+            cluster_nodes:
+              - 10.1.0.0/24
+            pod_cidr:
+              - 10.244.0.0/16
+            service_cidr:
+              - 10.96.0.0/12
+          fw_rollback_seconds: 10
+          fw_host_rules:
+            - name: allow-8080-from-runner
+              proto: tcp
+              ports: [8080]
+              sources: [mgmt_net]
+          EOF
+
+          cat > /tmp/e2e_vars_bad.yml <<'EOF'
+          fw_zones:
+            mgmt_net:
+              - 198.51.100.0/24
+            app_net:
+              - 10.0.0.0/16
+            cluster_nodes:
+              - 10.1.0.0/24
+            pod_cidr:
+              - 10.244.0.0/16
+            service_cidr:
+              - 10.96.0.0/12
+          fw_rollback_seconds: 10
+          fw_host_rules:
+            - name: allow-8080-from-runner
+              proto: tcp
+              ports: [8080]
+              sources: [mgmt_net]
+          EOF
+
+      - name: E2E 1 - Real SSH apply & TCP allow/drop verification
+        run: |
+          set -euo pipefail
+          ansible-playbook -i /tmp/e2e_inventory.ini playbooks/discover.yml
+          ansible-playbook -i /tmp/e2e_inventory.ini playbooks/apply.yml -e @/tmp/e2e_vars_good.yml
+
+          # 放行端口 8080 必须连通
+          python3 -c 'import socket; s=socket.create_connection(("172.28.0.10",8080),timeout=3); s.close(); print("OK: 8080 allowed")'
+          # 未放行端口 9090 必须被 drop（超时）
+          if python3 -c 'import socket; s=socket.create_connection(("172.28.0.10",9090),timeout=2); s.close()'; then
+            echo "ERROR: port 9090 should be dropped"
+            exit 1
+          fi
+          echo "OK: 9090 dropped as expected"
+
+      - name: E2E 2 - Wrong mgmt_net breaks SSH & auto-rollback rescues it
+        run: |
+          set -euo pipefail
+          # 预先建立一个 ControlMaster 长连接，验证 reset_connection 不会让它假通过
+          ssh -i /tmp/e2e_key -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+            -o ControlMaster=auto -o ControlPersist=60s -o ControlPath=/tmp/ansible-cm-%r@%h:%p \
+            fwops@172.28.0.10 "echo pre-warmed-cm"
+
+          # 故意改错 mgmt_net 下发：必须失败（超时）！
+          if ansible-playbook -i /tmp/e2e_inventory.ini playbooks/apply.yml -e @/tmp/e2e_vars_bad.yml; then
+            echo "ERROR: apply with wrong mgmt_net should have failed!"
+            exit 1
+          fi
+          echo "OK: apply 检测到新 SSH 不通并失败"
+
+          # 此时新建 SSH 连接必须确实被挡住
+          if ssh -i /tmp/e2e_key -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+            -o ControlPath=none -o ConnectTimeout=2 fwops@172.28.0.10 "echo should-fail"; then
+            echo "ERROR: SSH should be blocked before rollback!"
+            exit 1
+          fi
+          echo "OK: 回滚前新 SSH 确实被拦截"
+
+          # 等待定时回滚（10s）触发
+          echo "等待定时回滚恢复 SSH..."
+          sleep 14
+
+          # 验证新 SSH 已恢复连通！
+          ssh -i /tmp/e2e_key -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+            -o ControlPath=none -o ConnectTimeout=3 fwops@172.28.0.10 "echo ssh-rescued"
+          echo "OK: 定时回滚成功救回 SSH！"
+
+          # 验证规则文件和流量策略也已恢复
+          docker exec fw-target grep -q "172.28.0.1/32" /etc/nftables.d/fw_managed.nft
+          python3 -c 'import socket; s=socket.create_connection(("172.28.0.10",8080),timeout=3); s.close(); print("OK: 8080 restored")'
+          if python3 -c 'import socket; s=socket.create_connection(("172.28.0.10",9090),timeout=2); s.close()'; then
+            echo "ERROR: port 9090 should still be dropped after rollback"
+            exit 1
+          fi
+          echo "OK: 回滚后配置与流量策略均完全恢复"
+
+      - name: E2E 3 - Real block-ip drops active traffic
+        run: |
+          set -euo pipefail
+          # 先通过 ansible 真实调用 block-ip.yml 封禁控制机 IP（加 --force 或直接在目标机验）
+          # 注意：block-ip.yml 会从 172.28.0.1 连进去，nft add element 生效后立刻拦住后续包
+          ansible-playbook -i /tmp/e2e_inventory.ini playbooks/block-ip.yml \
+            -e "block_ip=172.28.0.1" -e "block_hours=1" || true
+
+          # 确认封禁集合已写入
+          docker exec fw-target nft list set inet fw_managed blocklist4 | grep -q "172.28.0.1"
+          # 此时从控制机访问原本放行的 8080 端口也必须被丢弃！
+          if python3 -c 'import socket; s=socket.create_connection(("172.28.0.10",8080),timeout=2); s.close()'; then
+            echo "ERROR: port 8080 should be dropped while 172.28.0.1 is blocked"
+            exit 1
+          fi
+          echo "OK: block-ip 真实拦截了来自 172.28.0.1 的放行端口 8080"
+
+          # 解除封禁后确认恢复连通
+          docker exec fw-target nft delete element inet fw_managed blocklist4 '{ 172.28.0.1 }'
+          python3 -c 'import socket; s=socket.create_connection(("172.28.0.10",8080),timeout=3); s.close(); print("OK: 8080 recovered after unblocking")'
+
+      - name: Cleanup E2E container and network
+        if: always()
+        run: |
+          docker rm -f fw-target 2>/dev/null || true
+          docker network rm fw-e2e-net 2>/dev/null || true
+          rm -f /tmp/e2e_key /tmp/e2e_key.pub /tmp/e2e_inventory.ini /tmp/e2e_vars_*.yml /tmp/ansible-cm-*
+
+
