@@ -245,18 +245,27 @@
     - not (fw_check_only | default(false) | bool)
     - fw_needs_load | bool
 
-# 先断开已有 SSH 复用连接，确保下一步真正走新连接握手验证；
-# mgmt_net 没包含 Semaphore 源 IP 时会超时，随后定时回滚自动恢复，不会锁死。
-- name: 重置当前 SSH 连接以强制新建连接验证
-  ansible.builtin.meta: reset_connection
+# 验证超时必须严格小于回滚等待时间，否则 wait_for_connection 会等到回滚救回 SSH 后误报成功
+- name: 计算安全的 SSH 验证超时时间
+  ansible.builtin.set_fact:
+    fw_effective_verify_timeout: "{{ [fw_verify_timeout | default(30) | int, ((fw_rollback_seconds | int) // 2)] | min }}"
   when:
     - not (fw_check_only | default(false) | bool)
     - fw_needs_load | bool
 
-- name: 验证新 SSH 连接可达
-  ansible.builtin.wait_for_connection:
-    delay: 2
-    timeout: 30
+- name: 校验回滚与验证超时窗口
+  ansible.builtin.assert:
+    that:
+      - fw_rollback_seconds | int >= 10
+      - fw_effective_verify_timeout | int >= 3
+      - (fw_effective_verify_timeout | int) < (fw_rollback_seconds | int)
+    fail_msg: "fw_rollback_seconds 必须 >= 10 秒且严格大于 SSH 验证超时。"
+  when:
+    - not (fw_check_only | default(false) | bool)
+    - fw_needs_load | bool
+
+- name: 执行新建 SSH 连接验证
+  ansible.builtin.include_tasks: verify_connection.yml
   when:
     - not (fw_check_only | default(false) | bool)
     - fw_needs_load | bool

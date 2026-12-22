@@ -2,6 +2,7 @@ fw_table: fw_managed
 fw_config_path: /etc/nftables.d/fw_managed.nft
 fw_backup_path: /etc/nftables.d/fw_managed.nft.bak
 fw_rollback_seconds: 180
+fw_verify_timeout: 30
 fw_log_drops: true
 fw_host_rules: []
 # 每日纠偏时设 true：即使配置文件没变也重载表，刷掉表内手动改动

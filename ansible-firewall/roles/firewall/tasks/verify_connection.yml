@@ -1,0 +1,10 @@
+---
+# 先断开已有 SSH 复用连接，确保下一步真正走新连接握手验证；
+# mgmt_net 没包含 Semaphore 源 IP 时会超时，随后定时回滚自动恢复，不会锁死。
+- name: 重置当前 SSH 连接以强制新建连接验证
+  ansible.builtin.meta: reset_connection
+
+- name: 验证新 SSH 连接可达
+  ansible.builtin.wait_for_connection:
+    delay: 2
+    timeout: "{{ fw_effective_verify_timeout | int }}"
