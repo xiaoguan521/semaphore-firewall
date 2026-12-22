@@ -1,0 +1,7 @@
+# 真实主机清单与本地密钥，切勿提交到 Git
+inventory/hosts.ini
+*.key
+*.pem
+fwops_key
+fwops_key.pub
+*.retry

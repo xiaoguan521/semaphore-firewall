@@ -1,0 +1,15 @@
+fw_rules_k8s_worker:
+  - name: k8s-kubelet
+    proto: tcp
+    ports: [10250]
+    sources: [cluster_nodes]
+  - name: k8s-pod-service
+    proto: any
+    ports: []
+    sources: [pod_cidr, service_cidr]
+  # NodePort 默认不对公网开。确有服务要暴露时，单机层逐个加，例如：
+  # - name: nodeport-ingress
+  #   proto: tcp
+  #   ports: [30080, 30443]
+  #   sources: [any]
+  # CNI 端口同 k8s_control.yml，按实际 CNI 补。

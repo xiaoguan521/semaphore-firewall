@@ -1,0 +1,5 @@
+fw_rules_web:
+  - name: http-https-public
+    proto: tcp
+    ports: [80, 443]
+    sources: [any]

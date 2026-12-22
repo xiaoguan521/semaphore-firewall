@@ -1,0 +1,10 @@
+---
+# 检查：渲染 + 语法校验 + diff，不落任何规则。Semaphore 模板「检查」用这个。
+- name: 防火墙规则检查（只读）
+  hosts: all
+  become: true
+  gather_facts: true
+  vars:
+    fw_check_only: true
+  roles:
+    - firewall

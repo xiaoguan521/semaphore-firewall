@@ -1,0 +1,49 @@
+---
+# 应急封 IP：Semaphore 模板设两个必填变量 block_ip、block_hours。
+# 元素带超时自动过期。注意：下次 apply 全量重载表会清掉临时封禁，
+# 需要长期封的 IP 请写进 group_vars 的规则并走正常下发。
+- name: 应急封禁 IP
+  hosts: all
+  become: true
+  gather_facts: false
+  tasks:
+    - name: 校验变量
+      ansible.builtin.assert:
+        that:
+          - block_ip is defined
+          - block_hours is defined
+          # 严格校验 IPv4 / IPv6 格式，防把 nft 语法拼进命令；时长 1-720 小时
+          - >-
+            (block_ip | string is match('^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$'))
+            or
+            (block_ip | string is match('^[0-9a-fA-F:]+$') and ':' in (block_ip | string) and ':::' not in (block_ip | string) and (block_ip | string | length) >= 2)
+          - block_hours | string is match('^[0-9]+$')
+          - block_hours | int >= 1
+          - block_hours | int <= 720
+        fail_msg: "需要合法的 block_ip（纯 IPv4/IPv6 地址）和 block_hours（1-720 的整数）。"
+
+    - name: 检查 fw_managed 表是否已存在
+      ansible.builtin.command: "nft list table inet fw_managed"
+      register: fw_block_table
+      changed_when: false
+      failed_when: false
+
+    - name: 确认表已下发
+      ansible.builtin.assert:
+        that:
+          - fw_block_table.rc == 0
+        fail_msg: "本机尚未下发 inet fw_managed 表，请先执行 apply.yml 后再封禁 IP。"
+
+    - name: 加入封禁集合（IPv4）
+      ansible.builtin.command: >-
+        nft add element inet fw_managed blocklist4
+        { {{ block_ip }} timeout {{ block_hours }}h }
+      changed_when: true
+      when: "':' not in block_ip"
+
+    - name: 加入封禁集合（IPv6）
+      ansible.builtin.command: >-
+        nft add element inet fw_managed blocklist6
+        { {{ block_ip }} timeout {{ block_hours }}h }
+      changed_when: true
+      when: "':' in block_ip"

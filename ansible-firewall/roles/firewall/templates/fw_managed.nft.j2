@@ -1,0 +1,64 @@
+# 由 Ansible 生成，勿手改。源头：group_vars / host_vars 里的 fw_*_rules。
+# 只管宿主机入站（input），不碰 forward / nat，不动 Docker、kube-proxy、CNI 的链。
+table inet {{ fw_table }} {}
+flush table inet {{ fw_table }}
+
+table inet {{ fw_table }} {
+    # 应急封 IP 的临时集合，元素带超时自动过期（见 playbooks/block-ip.yml）
+    set blocklist4 {
+        type ipv4_addr
+        flags timeout
+    }
+    set blocklist6 {
+        type ipv6_addr
+        flags timeout
+    }
+
+    chain input {
+        type filter hook input priority 0; policy drop;
+
+        iif "lo" accept
+        ct state established,related accept
+        ct state invalid drop
+        ip saddr @blocklist4 drop
+        ip6 saddr @blocklist6 drop
+        # ICMP / ICMPv6：先放行 PMTU 与邻居发现必需类型，其余再限速，避免误伤连通性
+        ip protocol icmp icmp type { destination-unreachable, time-exceeded, parameter-problem } accept
+        ip protocol icmp limit rate 10/second accept
+        ip6 nexthdr icmpv6 icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert, nd-redirect } accept
+        ip6 nexthdr icmpv6 limit rate 10/second accept
+{% for rule in fw_all_rules %}
+{%   set addrs = [] %}
+{%   for src in rule.sources %}
+{%     if src == 'any' %}
+{%       set _ = addrs.append('any') %}
+{%     else %}
+{%       set _ = addrs.extend(fw_zones[src]) %}
+{%     endif %}
+{%   endfor %}
+{%   set v4 = addrs | reject('search', ':') | reject('equalto', 'any') | unique | list %}
+{%   set v6 = addrs | select('search', ':') | unique | list %}
+{%   set ports = rule.ports | default([]) %}
+{%   set port_match = '' %}
+{%   if ports | length > 0 %}
+{%     set port_match = rule.proto ~ ' dport { ' ~ (ports | join(', ')) ~ ' } ' %}
+{%   elif rule.proto != 'any' %}
+{%     set port_match = 'meta l4proto ' ~ rule.proto ~ ' ' %}
+{%   endif %}
+{%   if 'any' in addrs %}
+        {{ port_match }}accept comment "{{ rule.name }}"
+{%   else %}
+{#     逐网段展开而非合并进匿名集合，避免跨地址簿网段重叠时老版本 nft 报 conflicting intervals #}
+{%     for addr in v4 %}
+        ip saddr {{ addr }} {{ port_match }}accept comment "{{ rule.name }}"
+{%     endfor %}
+{%     for addr in v6 %}
+        ip6 saddr {{ addr }} {{ port_match }}accept comment "{{ rule.name }}"
+{%     endfor %}
+{%   endif %}
+{% endfor %}
+{% if fw_log_drops %}
+        limit rate 5/minute log prefix "fw_managed drop: " level info
+{% endif %}
+    }
+}

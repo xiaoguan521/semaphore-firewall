@@ -1,0 +1,13 @@
+---
+# 下发：串行执行，一台失败即停。
+# 灰度：Semaphore 模板里用 --limit 先发每组一台，验证后再全量。
+# 纠偏：Semaphore 定时任务每天跑这个 playbook 并设 fw_force_reload=true，
+# 表内被手动改过的规则也会被刷回（同时会清掉临时封 IP 集合）。
+- name: 防火墙规则下发
+  hosts: all
+  become: true
+  gather_facts: true
+  serial: "{{ fw_serial | default(1) | int }}"
+  max_fail_percentage: 0
+  roles:
+    - firewall

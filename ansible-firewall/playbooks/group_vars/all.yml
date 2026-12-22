@@ -1,0 +1,32 @@
+# ===== 地址簿：规则里只引用名字，不写裸 IP。换 IP 只改这里。=====
+fw_zones:
+  # 管理入口：办公网 / VPN 网段。必填，SSH 只许这里连。
+  # 注意：必须包含 Semaphore 所在机器连到各服务器时用的源 IP，
+  # 否则 apply 后 Ansible 自己被挡在外面（回滚能救，但下发永远验证不过）。
+  mgmt_net:
+    - 203.0.113.0/24
+  # 应用层机器网段（db 组用）
+  app_net:
+    - 192.0.2.0/24
+  # K8s 节点网段
+  cluster_nodes:
+    - 192.0.2.32/27
+  # K8s Pod / Service 网段，按实际集群填写
+  pod_cidr:
+    - 10.244.0.0/16
+  service_cidr:
+    - 10.96.0.0/12
+
+# SSH 端口：必须与 inventory 里的 ansible_port 一致，角色里有断言校验
+fw_ssh_port: 22
+
+# ===== 基线规则：所有机器一致 =====
+fw_baseline_rules:
+  - name: ssh-from-mgmt
+    proto: tcp
+    ports: ["{{ fw_ssh_port | default(22) }}"]
+    sources: [mgmt_net]
+
+# 角色组规则在 playbooks/group_vars/<组名>.yml 里定义 fw_rules_<组名>，
+# 单机特殊规则在 playbooks/host_vars/<主机名>.yml 里定义 fw_host_rules。
+# 最终规则 = 基线 + 各组 + 单机，见 roles/firewall/defaults/main.yml。

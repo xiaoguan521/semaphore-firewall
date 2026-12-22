@@ -1,0 +1,22 @@
+services:
+  semaphore:
+    image: semaphoreui/semaphore:v2.20.23
+    container_name: semaphore
+    restart: unless-stopped
+    ports:
+      # 只绑本机回环，前面放 HTTPS 反代或只走 VPN/SSH 隧道访问
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - ./data:/var/lib/semaphore
+      - ./config:/etc/semaphore
+    environment:
+      TZ: Asia/Shanghai
+      SEMAPHORE_SCHEDULE_TIMEZONE: Asia/Shanghai
+      SEMAPHORE_DB_DIALECT: sqlite
+      SEMAPHORE_DB_PATH: /var/lib/semaphore
+      SEMAPHORE_PLAYBOOK_PATH: /tmp/semaphore/
+      SEMAPHORE_ADMIN: ${SEMAPHORE_ADMIN:-admin}
+      SEMAPHORE_ADMIN_NAME: ${SEMAPHORE_ADMIN_NAME:-Admin}
+      SEMAPHORE_ADMIN_EMAIL: ${SEMAPHORE_ADMIN_EMAIL:-admin@localhost}
+      SEMAPHORE_ADMIN_PASSWORD: ${SEMAPHORE_ADMIN_PASSWORD:?set SEMAPHORE_ADMIN_PASSWORD in .env}
+      SEMAPHORE_ACCESS_KEY_ENCRYPTION: ${SEMAPHORE_ACCESS_KEY_ENCRYPTION:?set SEMAPHORE_ACCESS_KEY_ENCRYPTION in .env}

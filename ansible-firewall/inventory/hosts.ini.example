@@ -1,0 +1,33 @@
+# 复制为 hosts.ini 后填写。一台机器可以同时出现在多个组，规则自动叠加。
+# ansible_user 用专用运维账号，不要用 root 直连。
+
+[web]
+web-01 ansible_host=192.0.2.11
+web-02 ansible_host=192.0.2.12
+
+[db]
+db-01 ansible_host=192.0.2.21
+
+[docker]
+web-01
+
+[k8s_control]
+k8s-cp-01 ansible_host=192.0.2.31
+
+[k8s_worker]
+k8s-w-01 ansible_host=192.0.2.41
+k8s-w-02 ansible_host=192.0.2.42
+
+[public]
+web-01
+web-02
+k8s-cp-01
+k8s-w-01
+k8s-w-02
+
+[internal]
+db-01
+
+[all:vars]
+ansible_user=fwops
+ansible_port=22

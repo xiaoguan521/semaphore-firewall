@@ -1,0 +1,57 @@
+---
+# 摸底（只读）：验证 SSH 可达、系统版本、nft 是否存在、现有规则表、
+# 是否跑 Docker / kubelet。第一步先跑这个，什么都不改。
+- name: 服务器摸底（只读）
+  hosts: all
+  become: true
+  gather_facts: true
+  tasks:
+    - name: SSH 与 Python 连通性
+      ansible.builtin.ping:
+
+    - name: nft 版本
+      ansible.builtin.command: "nft --version"
+      register: fw_nft_ver
+      changed_when: false
+      failed_when: false
+
+    - name: 现有 nft 表（确认 Docker/K8s 的表都在）
+      ansible.builtin.command: "nft list tables"
+      register: fw_tables
+      changed_when: false
+      failed_when: false
+
+    - name: Docker / kubelet 是否在跑
+      ansible.builtin.command: "systemctl is-active docker kubelet"
+      register: fw_svcs
+      changed_when: false
+      failed_when: false
+
+    - name: 已有防火墙服务（ufw / firewalld）状态
+      ansible.builtin.command: "systemctl is-active ufw firewalld"
+      register: fw_existing_fw
+      changed_when: false
+      failed_when: false
+
+    - name: iptables 版本（确认是否走 nft 后端）
+      ansible.builtin.command: "iptables --version"
+      register: fw_iptables_ver
+      changed_when: false
+      failed_when: false
+
+    - name: SELinux 状态
+      ansible.builtin.command: "getenforce"
+      register: fw_selinux
+      changed_when: false
+      failed_when: false
+
+    - name: 汇总
+      ansible.builtin.debug:
+        msg:
+          - "{{ inventory_hostname }} {{ ansible_distribution }} {{ ansible_distribution_version }} (family={{ ansible_os_family }}, pkg_mgr={{ ansible_pkg_mgr }}) kernel {{ ansible_kernel }}"
+          - "nft: {{ fw_nft_ver.stdout | default('未安装') }}"
+          - "tables: {{ fw_tables.stdout_lines | default([]) }}"
+          - "docker/kubelet: {{ fw_svcs.stdout_lines | default([]) }}"
+          - "ufw/firewalld: {{ fw_existing_fw.stdout_lines | default([]) }}"
+          - "iptables: {{ fw_iptables_ver.stdout | default('未安装') }}"
+          - "selinux: {{ fw_selinux.stdout | default('未安装/无') }}"

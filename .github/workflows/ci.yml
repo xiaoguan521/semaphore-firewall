@@ -1,0 +1,143 @@
+name: CI Verify Firewall Playbooks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ansible-firewall
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install nftables and ansible-core
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nftables python3-pip
+          python3 -m pip install --upgrade --break-system-packages ansible-core
+          ansible-playbook --version
+          nft --version
+
+      - name: Validate compose.yaml
+        working-directory: .
+        env:
+          SEMAPHORE_ADMIN_PASSWORD: ci-dummy-password
+          SEMAPHORE_ACCESS_KEY_ENCRYPTION: Y2ktZHVtbXktZW5jcnlwdGlvbi1rZXktMzItYnl0ZXM=
+        run: docker compose -f compose.yaml config > /dev/null
+
+      - name: Ansible playbook syntax check
+        run: |
+          for pb in playbooks/discover.yml playbooks/check.yml playbooks/apply.yml playbooks/block-ip.yml playbooks/audit.yml; do
+            echo "=== syntax-check: $pb ==="
+            ansible-playbook -i inventory/hosts.ini.example "$pb" --syntax-check
+          done
+
+      - name: Run check.yml on localhost across role combinations (with real nft -c -f)
+        run: |
+          cat > /tmp/ci_inventory.ini <<'EOF'
+          [web]
+          localhost ansible_connection=local
+
+          [docker]
+          localhost ansible_connection=local
+
+          [db]
+          localhost ansible_connection=local
+
+          [k8s_control]
+          localhost ansible_connection=local
+
+          [k8s_worker]
+          localhost ansible_connection=local
+          EOF
+
+          # 1. check.yml 默认运行（验证 nft -c -f 与清理临时文件）
+          ansible-playbook -i /tmp/ci_inventory.ini playbooks/check.yml -e ansible_become=true
+          test ! -f /tmp/fw_managed.check.nft
+
+          # 2. 覆盖重叠网段、any 混用、IPv6 与端口范围的模板渲染 + nft -c -f 校验
+          cat > /tmp/ci_extra_vars.yml <<'EOF'
+          fw_zones:
+            mgmt_net:
+              - 192.0.2.0/24
+              - 2001:db8::/32
+            app_net:
+              - 10.0.0.0/16
+            cluster_nodes:
+              - 10.0.1.0/24
+            pod_cidr:
+              - 10.244.0.0/16
+            service_cidr:
+              - 10.96.0.0/12
+          fw_host_rules:
+            - name: overlap-and-range-test
+              proto: tcp
+              ports: [8080, "30000-30010"]
+              sources: [app_net, cluster_nodes]
+            - name: any-mixed-test
+              proto: tcp
+              ports: [8443]
+              sources: [any, mgmt_net]
+          EOF
+          ansible-playbook -i /tmp/ci_inventory.ini playbooks/check.yml -e ansible_become=true -e @/tmp/ci_extra_vars.yml
+
+      - name: Negative tests for security assertions
+        run: |
+          expect_fail() {
+            local desc="$1"
+            shift
+            echo "=== Expect FAIL: $desc ==="
+            if "$@"; then
+              echo "ERROR: expected failure but succeeded for: $desc"
+              exit 1
+            else
+              echo "OK: blocked as expected ($desc)"
+            fi
+          }
+
+          # block-ip.yml 非法 IP 与时长
+          expect_fail "block-ip command injection" \
+            ansible-playbook -i /tmp/ci_inventory.ini playbooks/block-ip.yml -e "block_ip='1.2.3.4; rm -rf /'" -e "block_hours=1"
+          expect_fail "block-ip dots only" \
+            ansible-playbook -i /tmp/ci_inventory.ini playbooks/block-ip.yml -e "block_ip='...'" -e "block_hours=1"
+          expect_fail "block-ip invalid ipv4" \
+            ansible-playbook -i /tmp/ci_inventory.ini playbooks/block-ip.yml -e "block_ip='1.2.3.4.5'" -e "block_hours=1"
+          expect_fail "block-ip hours=0" \
+            ansible-playbook -i /tmp/ci_inventory.ini playbooks/block-ip.yml -e "block_ip='1.2.3.4'" -e "block_hours=0"
+          expect_fail "block-ip hours=721" \
+            ansible-playbook -i /tmp/ci_inventory.ini playbooks/block-ip.yml -e "block_ip='1.2.3.4'" -e "block_hours=721"
+
+          # fw_ssh_port != ansible_port
+          expect_fail "ssh port mismatch" \
+            ansible-playbook -i /tmp/ci_inventory.ini playbooks/check.yml -e "fw_ssh_port=2222" -e "ansible_port=22"
+
+          # mgmt_net 全网开放
+          expect_fail "mgmt_net 0.0.0.0/0" \
+            ansible-playbook -i /tmp/ci_inventory.ini playbooks/check.yml -e '{"fw_zones":{"mgmt_net":["0.0.0.0/0"],"app_net":["10.0.0.0/8"],"cluster_nodes":["10.1.0.0/24"],"pod_cidr":["10.244.0.0/16"],"service_cidr":["10.96.0.0/12"]}}'
+
+          # 端口越界
+          expect_fail "port out of range 65536" \
+            ansible-playbook -i /tmp/ci_inventory.ini playbooks/check.yml -e '{"fw_host_rules":[{"name":"bad-port","proto":"tcp","ports":[65536],"sources":["mgmt_net"]}]}'
+
+          # 未知地址簿
+          expect_fail "unknown zone" \
+            ansible-playbook -i /tmp/ci_inventory.ini playbooks/check.yml -e '{"fw_host_rules":[{"name":"bad-zone","proto":"tcp","ports":[8080],"sources":["no_such_zone"]}]}'
+
+          # 空地址簿
+          expect_fail "empty zone" \
+            ansible-playbook -i /tmp/ci_inventory.ini playbooks/check.yml -e '{"fw_zones":{"mgmt_net":["192.0.2.0/24"],"app_net":[],"cluster_nodes":["10.1.0.0/24"],"pod_cidr":["10.244.0.0/16"],"service_cidr":["10.96.0.0/12"]}}'
+
+          # 未下发表时 block-ip 应明确失败提示
+          expect_fail "block-ip before apply" \
+            ansible-playbook -i /tmp/ci_inventory.ini playbooks/block-ip.yml -e ansible_become=true -e "block_ip='1.2.3.4'" -e "block_hours=1"
+
+      - name: Run read-only discover.yml and audit.yml on localhost
+        run: |
+          ansible-playbook -i /tmp/ci_inventory.ini playbooks/discover.yml -e ansible_become=true
+          ansible-playbook -i /tmp/ci_inventory.ini playbooks/audit.yml -e ansible_become=true

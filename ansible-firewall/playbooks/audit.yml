@@ -1,0 +1,25 @@
+---
+# 审计：收集每台机器当前实际规则和监听端口，只读。
+- name: 防火墙审计（只读）
+  hosts: all
+  become: true
+  gather_facts: false
+  tasks:
+    - name: 当前 fw_managed 表
+      ansible.builtin.command: "nft list table inet fw_managed"
+      register: fw_current
+      changed_when: false
+      failed_when: false
+
+    - name: 监听端口
+      ansible.builtin.command: "ss -tulnp"
+      register: fw_listen
+      changed_when: false
+
+    - name: 汇总
+      ansible.builtin.debug:
+        msg:
+          - "=== {{ inventory_hostname }} fw_managed ==="
+          - "{{ fw_current.stdout_lines | default(['(表不存在，尚未下发)']) }}"
+          - "=== 监听端口 ==="
+          - "{{ fw_listen.stdout_lines }}"

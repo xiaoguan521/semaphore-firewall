@@ -1,0 +1,6 @@
+fw_rules_db:
+  # 数据库只许应用层连，端口按实际改（MySQL 3306 / PostgreSQL 5432）
+  - name: db-from-app
+    proto: tcp
+    ports: [3306, 5432]
+    sources: [app_net]

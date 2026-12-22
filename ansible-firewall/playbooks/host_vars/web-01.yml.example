@@ -1,0 +1,6 @@
+# 单机特殊规则示例，复制为 host_vars/<主机名>.yml 使用。越少越好。
+fw_host_rules:
+  - name: node-exporter-from-mgmt
+    proto: tcp
+    ports: [9100]
+    sources: [mgmt_net]

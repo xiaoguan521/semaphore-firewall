@@ -1,0 +1,269 @@
+---
+# 安全断言：管理网段没填或 SSH 对全网开放时直接拒绝执行
+- name: 校验地址簿与 SSH 端口
+  ansible.builtin.assert:
+    that:
+      - fw_zones.mgmt_net | length > 0
+      - "'0.0.0.0/0' not in fw_zones.mgmt_net"
+      - "'::/0' not in fw_zones.mgmt_net"
+      # 基线放行的 SSH 端口必须就是 Ansible 实际连的端口，否则下发即锁死
+      - (fw_ssh_port | default(22) | int) == (ansible_port | default(22) | int)
+    fail_msg: >-
+      mgmt_net 必须填真实管理网段（且包含 Semaphore 机器的源 IP），
+      fw_ssh_port 必须与 inventory 的 ansible_port 一致。
+
+# 规则叠加：基线 + 所在各组（fw_rules_<组名>）+ 单机
+- name: 汇总基线规则
+  ansible.builtin.set_fact:
+    fw_all_rules: "{{ fw_baseline_rules }}"
+
+- name: 叠加组规则
+  ansible.builtin.set_fact:
+    fw_all_rules: "{{ fw_all_rules + (hostvars[inventory_hostname]['fw_rules_' ~ item] | default([])) }}"
+  loop: "{{ group_names }}"
+
+- name: 叠加单机规则
+  ansible.builtin.set_fact:
+    fw_all_rules: "{{ fw_all_rules + fw_host_rules }}"
+
+- name: 校验每条规则（协议/端口/来源地址簿/名称）
+  ansible.builtin.assert:
+    that:
+      - item.proto in ['tcp', 'udp', 'any']
+      - item.proto != 'any' or (item.ports | default([]) | length == 0)
+      - item.ports is not defined or (item.ports is sequence and item.ports is not string)
+      - (item.ports | default([]) | map('string') | reject('match', '^([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])(-([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?$') | list | length) == 0
+      - item.sources | length > 0
+      - item.sources | difference(fw_zones.keys() | list + ['any']) | length == 0
+      - item.name is match('^[A-Za-z0-9_.-]+$')
+    fail_msg: >-
+      规则 {{ item.name | default('?') }} 不合法：proto 只能 tcp/udp/any，any 不能带端口，
+      ports 必须为 1-65535 的端口或范围，sources 必须是地址簿名字或 any。
+  loop: "{{ fw_all_rules }}"
+  loop_control:
+    label: "{{ item.name | default('?') }}"
+
+- name: 校验规则引用的地址簿非空
+  ansible.builtin.assert:
+    that:
+      - (fw_zones[item.1] | default([]) | length) > 0
+    fail_msg: "规则 {{ item.0.name }} 引用的地址簿 '{{ item.1 }}' 为空，避免静默丢规则。"
+  loop: "{{ fw_all_rules | subelements('sources') }}"
+  loop_control:
+    label: "{{ item.0.name }} -> {{ item.1 }}"
+  when: item.1 != 'any'
+
+# 检查模式只读：不装包、不建目录。nft 不存在时跳过语法校验并明说。
+- name: 检查 nft 是否存在
+  ansible.builtin.command: "nft --version"
+  register: fw_nft_check
+  changed_when: false
+  failed_when: false
+
+- name: nft 未安装提示（检查模式）
+  ansible.builtin.debug:
+    msg: "警告：本机未装 nft，检查模式跳过语法校验；apply 时会自动安装 nftables。"
+  when:
+    - fw_check_only | default(false) | bool
+    - fw_nft_check.rc != 0
+
+- name: 确保 nftables 已安装（apt 系：Debian/Ubuntu）
+  ansible.builtin.apt:
+    name: nftables
+    state: present
+    update_cache: false
+  when:
+    - ansible_pkg_mgr == 'apt'
+    - not (fw_check_only | default(false) | bool)
+
+- name: 确保 nftables 已安装（RPM 系：RHEL/麒麟 Kylin/openEuler 等）
+  ansible.builtin.package:
+    name: nftables
+    state: present
+  when:
+    - ansible_pkg_mgr in ['dnf', 'yum']
+    - not (fw_check_only | default(false) | bool)
+
+- name: 创建配置目录
+  ansible.builtin.file:
+    path: /etc/nftables.d
+    state: directory
+    mode: "0755"
+  when: not (fw_check_only | default(false) | bool)
+
+# 检查模式：只渲染到临时文件做语法校验和 diff，不落规则
+- name: 渲染待检配置并校验语法
+  ansible.builtin.template:
+    src: fw_managed.nft.j2
+    dest: /tmp/fw_managed.check.nft
+    mode: "0600"
+    validate: "{{ 'nft -c -f %s' if fw_nft_check.rc == 0 else 'true %s' }}"
+  when: fw_check_only | default(false) | bool
+
+- name: 当前配置是否存在
+  ansible.builtin.stat:
+    path: "{{ fw_config_path }}"
+  register: fw_config_stat
+  when: fw_check_only | default(false) | bool
+
+- name: 与当前配置比对
+  ansible.builtin.command: "diff -u {{ fw_config_path }} /tmp/fw_managed.check.nft"
+  register: fw_diff
+  changed_when: fw_diff.rc == 1
+  failed_when: fw_diff.rc > 1
+  when:
+    - fw_check_only | default(false) | bool
+    - fw_config_stat.stat.exists
+
+- name: 显示差异（已有配置）
+  ansible.builtin.debug:
+    var: fw_diff.stdout_lines
+  when:
+    - fw_check_only | default(false) | bool
+    - fw_config_stat.stat.exists
+
+- name: 首次下发提示（无现配置可比）
+  ansible.builtin.debug:
+    msg: "首次下发：{{ fw_config_path }} 不存在，重点核对 SSH 来源网段与端口。"
+  when:
+    - fw_check_only | default(false) | bool
+    - not fw_config_stat.stat.exists
+
+- name: 清理检查模式临时文件
+  ansible.builtin.file:
+    path: /tmp/fw_managed.check.nft
+    state: absent
+  changed_when: false
+  when: fw_check_only | default(false) | bool
+
+# 以下为正式下发：备份 -> 定时回滚保险 -> 原子加载 -> 验证连通 -> 取消回滚
+- name: 探测 nft 命令绝对路径
+  ansible.builtin.shell: "command -v nft"
+  register: fw_nft_bin_cmd
+  changed_when: false
+  when: not (fw_check_only | default(false) | bool)
+
+- name: 检查当前配置是否存在（用于决定是否备份）
+  ansible.builtin.stat:
+    path: "{{ fw_config_path }}"
+  register: fw_apply_config_stat
+  when: not (fw_check_only | default(false) | bool)
+
+- name: 备份当前配置（仅在旧配置存在时执行，失败即中止）
+  ansible.builtin.copy:
+    src: "{{ fw_config_path }}"
+    dest: "{{ fw_backup_path }}"
+    remote_src: true
+    mode: "0600"
+  when:
+    - not (fw_check_only | default(false) | bool)
+    - fw_apply_config_stat.stat.exists
+
+- name: 渲染新配置（先过语法校验）
+  ansible.builtin.template:
+    src: fw_managed.nft.j2
+    dest: "{{ fw_config_path }}"
+    mode: "0600"
+    validate: "{{ fw_nft_bin_cmd.stdout | trim }} -c -f %s"
+  register: fw_rendered
+  when: not (fw_check_only | default(false) | bool)
+
+- name: 安装开机加载服务
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/fw-managed.service
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=Managed host firewall (fw_managed nftables table)
+      DefaultDependencies=no
+      Wants=network-pre.target
+      Before=network-pre.target shutdown.target
+      Conflicts=shutdown.target
+
+      [Service]
+      Type=oneshot
+      ExecStart={{ fw_nft_bin_cmd.stdout | trim }} -f {{ fw_config_path }}
+      RemainAfterExit=yes
+
+      [Install]
+      WantedBy=sysinit.target
+  when: not (fw_check_only | default(false) | bool)
+
+- name: 启用开机加载
+  ansible.builtin.systemd:
+    name: fw-managed.service
+    enabled: true
+    daemon_reload: true
+  when: not (fw_check_only | default(false) | bool)
+
+# 是否需要真正加载：配置变了 / 表不存在（被手动删或没加载）/ 纠偏强制重载。
+# 只看配置文件变化的话，表被手动改掉时每日纠偏刷不回来。
+- name: 当前表是否存在
+  ansible.builtin.command: "nft list table inet {{ fw_table }}"
+  register: fw_table_check
+  changed_when: false
+  failed_when: false
+  when: not (fw_check_only | default(false) | bool)
+
+- name: 判定是否需要加载
+  ansible.builtin.set_fact:
+    fw_needs_load: >-
+      {{ (fw_rendered.changed | default(false))
+         or (fw_table_check.rc | default(1) != 0)
+         or (fw_force_reload | default(false) | bool) }}
+  when: not (fw_check_only | default(false) | bool)
+
+- name: 清掉上次残留的回滚定时器与服务状态
+  ansible.builtin.shell: |
+    systemctl stop fw-rollback.timer fw-rollback.service 2>/dev/null || true
+    systemctl reset-failed fw-rollback.timer fw-rollback.service 2>/dev/null || true
+  changed_when: false
+  when:
+    - not (fw_check_only | default(false) | bool)
+    - fw_needs_load | bool
+
+# 回滚必须同时恢复配置文件，否则重启后开机服务又把坏配置加载回来，
+# 且下次 apply 会把坏配置当备份。无备份（首次）则删表并删配置文件。
+- name: 武装定时回滚（验证失败自动恢复旧规则和旧配置）
+  ansible.builtin.command: >-
+    systemd-run --on-active={{ fw_rollback_seconds }}s
+    --unit=fw-rollback --collect
+    /bin/sh -c 'if [ -f {{ fw_backup_path }} ]; then
+    cp {{ fw_backup_path }} {{ fw_config_path }} && {{ fw_nft_bin_cmd.stdout | trim }} -f {{ fw_config_path }};
+    else {{ fw_nft_bin_cmd.stdout | trim }} delete table inet {{ fw_table }}; rm -f {{ fw_config_path }}; fi'
+  changed_when: true
+  when:
+    - not (fw_check_only | default(false) | bool)
+    - fw_needs_load | bool
+
+- name: 原子加载新规则（只替换自己的表）
+  ansible.builtin.command: "{{ fw_nft_bin_cmd.stdout | trim }} -f {{ fw_config_path }}"
+  changed_when: true
+  when:
+    - not (fw_check_only | default(false) | bool)
+    - fw_needs_load | bool
+
+# 先断开已有 SSH 复用连接，确保下一步真正走新连接握手验证；
+# mgmt_net 没包含 Semaphore 源 IP 时会超时，随后定时回滚自动恢复，不会锁死。
+- name: 重置当前 SSH 连接以强制新建连接验证
+  ansible.builtin.meta: reset_connection
+  when:
+    - not (fw_check_only | default(false) | bool)
+    - fw_needs_load | bool
+
+- name: 验证新 SSH 连接可达
+  ansible.builtin.wait_for_connection:
+    delay: 2
+    timeout: 30
+  when:
+    - not (fw_check_only | default(false) | bool)
+    - fw_needs_load | bool
+
+- name: 验证通过，取消定时回滚并清理状态
+  ansible.builtin.shell: |
+    systemctl stop fw-rollback.timer fw-rollback.service 2>/dev/null || true
+    systemctl reset-failed fw-rollback.timer fw-rollback.service 2>/dev/null || true
+  changed_when: true
+  when:
+    - not (fw_check_only | default(false) | bool)
+    - fw_needs_load | bool

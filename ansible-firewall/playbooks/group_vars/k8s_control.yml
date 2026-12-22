@@ -1,0 +1,30 @@
+fw_rules_k8s_control:
+  # apiserver：管理网段 + 所有节点
+  - name: k8s-apiserver
+    proto: tcp
+    ports: [6443]
+    sources: [mgmt_net, cluster_nodes]
+  # etcd：只许控制面之间（cluster_nodes 里若混有 worker，请拆一个 control_net 地址簿）
+  - name: k8s-etcd
+    proto: tcp
+    ports: [2379, 2380]
+    sources: [cluster_nodes]
+  # kubelet：只许控制面访问（同上，严格时拆地址簿）
+  - name: k8s-kubelet
+    proto: tcp
+    ports: [10250]
+    sources: [cluster_nodes]
+  # Pod/Service 网段回连宿主机
+  - name: k8s-pod-service
+    proto: any
+    ports: []
+    sources: [pod_cidr, service_cidr]
+  # CNI 端口按实际填写，示例为 Calico BGP + VXLAN：
+  # - name: cni-calico
+  #   proto: tcp
+  #   ports: [179]
+  #   sources: [cluster_nodes]
+  # - name: cni-calico-vxlan
+  #   proto: udp
+  #   ports: [4789]
+  #   sources: [cluster_nodes]
