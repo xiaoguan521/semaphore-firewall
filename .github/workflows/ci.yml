@@ -331,7 +331,7 @@ jobs:
               - 10.244.0.0/16
             service_cidr:
               - 10.96.0.0/12
-          fw_rollback_seconds: 10
+          fw_rollback_seconds: 20
           fw_host_rules:
             - name: allow-8080-from-runner
               proto: tcp
@@ -377,9 +377,9 @@ jobs:
           fi
           echo "OK: 回滚前新 SSH 确实被拦截"
 
-          # 等待定时回滚（10s）触发
+          # 等待定时回滚（20s）触发
           echo "等待定时回滚恢复 SSH..."
-          sleep 14
+          sleep 12
 
           # 验证新 SSH 已恢复连通！
           ssh -i /tmp/e2e_key -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
