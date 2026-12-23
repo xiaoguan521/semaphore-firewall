@@ -267,6 +267,10 @@ def init_db():
             ("drop_logs", "log_hash", "TEXT NOT NULL DEFAULT ''"),
             ("tasks", "summary", "TEXT NOT NULL DEFAULT ''"),
             ("hosts", "applied_cfg_sha", "TEXT NOT NULL DEFAULT ''"),
+            ("hosts", "applied_plan_sha", "TEXT NOT NULL DEFAULT ''"),
+            ("hosts", "applied_policies_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("hosts", "applied_at", "INTEGER"),
+            ("hosts", "applied_task_id", "INTEGER"),
             ("change_requests", "snapshot_id", "INTEGER"),
         ]
         for tbl, col, ddl in migrations:
@@ -551,11 +555,22 @@ def delete_environment(code: str):
 
 
 # --- Hosts ---
+def _parse_json_obj(raw: Optional[str]) -> Dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
 def list_hosts(include_secret: bool = False) -> List[Dict[str, Any]]:
     with get_conn() as conn:
         rows = conn.execute("SELECT * FROM hosts ORDER BY env_code ASC, id ASC").fetchall()
     result = []
     for r in rows:
+        keys = set(r.keys())
         item = {
             "id": r["id"],
             "name": r["name"],
@@ -570,7 +585,11 @@ def list_hosts(include_secret: bool = False) -> List[Dict[str, Any]]:
             "last_info": r["last_info"],
             "health_status": r["health_status"] or "unknown",
             "drift_detail": r["drift_detail"] or "",
-            "applied_cfg_sha": r["applied_cfg_sha"] if "applied_cfg_sha" in r.keys() else "",
+            "applied_cfg_sha": r["applied_cfg_sha"] if "applied_cfg_sha" in keys else "",
+            "applied_plan_sha": r["applied_plan_sha"] if "applied_plan_sha" in keys else "",
+            "applied_policies": _parse_json_obj(r["applied_policies_json"]) if "applied_policies_json" in keys else {},
+            "applied_at": r["applied_at"] if "applied_at" in keys else None,
+            "applied_task_id": r["applied_task_id"] if "applied_task_id" in keys else None,
             "last_check_at": r["last_check_at"],
             "created_at": r["created_at"],
             "updated_at": r["updated_at"],
@@ -586,6 +605,7 @@ def get_host(host_id: int) -> Optional[Dict[str, Any]]:
         r = conn.execute("SELECT * FROM hosts WHERE id = ?", (host_id,)).fetchone()
     if not r:
         return None
+    keys = set(r.keys())
     return {
         "id": r["id"],
         "name": r["name"],
@@ -600,7 +620,11 @@ def get_host(host_id: int) -> Optional[Dict[str, Any]]:
         "last_info": r["last_info"],
         "health_status": r["health_status"] or "unknown",
         "drift_detail": r["drift_detail"] or "",
-        "applied_cfg_sha": r["applied_cfg_sha"] if "applied_cfg_sha" in r.keys() else "",
+        "applied_cfg_sha": r["applied_cfg_sha"] if "applied_cfg_sha" in keys else "",
+        "applied_plan_sha": r["applied_plan_sha"] if "applied_plan_sha" in keys else "",
+        "applied_policies": _parse_json_obj(r["applied_policies_json"]) if "applied_policies_json" in keys else {},
+        "applied_at": r["applied_at"] if "applied_at" in keys else None,
+        "applied_task_id": r["applied_task_id"] if "applied_task_id" in keys else None,
         "last_check_at": r["last_check_at"],
     }
 
@@ -659,6 +683,39 @@ def update_host_applied_sha(name: str, cfg_sha: str):
             "UPDATE hosts SET applied_cfg_sha=?, updated_at=? WHERE name=?",
             ((cfg_sha or "").strip(), now, name),
         )
+
+
+def update_host_applied_state(
+    name: str,
+    cfg_sha: str,
+    plan_sha: str = "",
+    applied_policies: Optional[Dict[str, Any]] = None,
+    task_id: Optional[int] = None,
+    clear: bool = False,
+):
+    now = int(time.time())
+    with get_conn() as conn:
+        if clear:
+            conn.execute(
+                """
+                UPDATE hosts
+                SET applied_cfg_sha='', applied_plan_sha='', applied_policies_json='{}',
+                    applied_at=NULL, applied_task_id=NULL, updated_at=?
+                WHERE name=?
+                """,
+                (now, name),
+            )
+        else:
+            pol_json = json.dumps(applied_policies or {}, ensure_ascii=False)
+            conn.execute(
+                """
+                UPDATE hosts
+                SET applied_cfg_sha=?, applied_plan_sha=?, applied_policies_json=?,
+                    applied_at=?, applied_task_id=?, updated_at=?
+                WHERE name=?
+                """,
+                ((cfg_sha or "").strip(), (plan_sha or "").strip(), pol_json, now, task_id, now, name),
+            )
 
 
 def update_host_health(name: str, status: str, drift_detail: str = "", last_info: Optional[str] = None):

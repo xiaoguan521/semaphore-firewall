@@ -297,8 +297,19 @@ def ping():
 
 # --- Offline / On-Demand Mode (安全下线与冷启动恢复) ---
 @app.get("/api/offline/status")
-def api_offline_status(_: Dict[str, Any] = Depends(require_auth)):
-    return db.get_offline_readiness()
+def api_offline_status(user: Dict[str, Any] = Depends(require_auth)):
+    res = db.get_offline_readiness()
+    sync = runner.compute_sync_status(allowed_envs=user.get("allowed_envs"))
+    pending_cnt = sync["summary"]["pending_hosts_count"]
+    res["pending_hosts"] = pending_cnt
+    if pending_cnt > 0:
+        res["warnings"].append(f"当前仍有 {pending_cnt} 台服务器的策略变更尚未下发到主机，建议先完成下发再下线！")
+    return res
+
+
+@app.get("/api/sync-status")
+def api_sync_status(user: Dict[str, Any] = Depends(require_auth)):
+    return runner.compute_sync_status(allowed_envs=user.get("allowed_envs"))
 
 
 @app.get("/api/backup/export")
@@ -347,11 +358,14 @@ def me(user: Dict[str, Any] = Depends(require_auth)):
 
 # --- Dashboard & Monitoring ---
 @app.get("/api/dashboard")
-def api_dashboard(_: Dict[str, Any] = Depends(require_auth)):
-    hosts = db.list_hosts(include_secret=False)
-    envs = db.list_environments()
+def api_dashboard(user: Dict[str, Any] = Depends(require_auth)):
+    allowed_envs = user.get("allowed_envs") or ["*"]
+    hosts = [h for h in db.list_hosts(include_secret=False) if _env_allowed(user, h["env_code"])]
+    envs = [e for e in db.list_environments() if _env_allowed(user, e["code"])]
     policies = db.list_policies()
     analysis = runner.analyze_policies()
+    sync = runner.compute_sync_status(allowed_envs=allowed_envs)
+    sync_sum = sync["summary"]
     drops = db.get_drop_stats(hours=24)
     pending_changes = sum(1 for c in db.list_change_requests(50) if c["status"] == "pending")
 
@@ -369,7 +383,15 @@ def api_dashboard(_: Dict[str, Any] = Depends(require_auth)):
             "online": sum(1 for h in eh if h.get("health_status") == "online"),
             "drift": sum(1 for h in eh if h.get("health_status") == "drift"),
             "offline": sum(1 for h in eh if h.get("health_status") == "offline"),
+            "synced": sum(1 for h in eh if (sync["hosts"].get(h["name"]) or {}).get("sync_status") == "synced"),
+            "pending": sum(1 for h in eh if (sync["hosts"].get(h["name"]) or {}).get("needs_apply")),
         })
+
+    pending_list = [
+        sync["hosts"][h["name"]]
+        for h in hosts
+        if (sync["hosts"].get(h["name"]) or {}).get("needs_apply")
+    ][:30]
 
     return {
         "kpi": {
@@ -377,6 +399,11 @@ def api_dashboard(_: Dict[str, Any] = Depends(require_auth)):
             "online_hosts": health_counts["online"],
             "drift_hosts": health_counts["drift"],
             "offline_hosts": health_counts["offline"],
+            "synced_hosts": sync_sum["synced_hosts"],
+            "pending_hosts": sync_sum["pending_hosts_count"],
+            "never_applied_hosts": sync_sum["never_applied_hosts"],
+            "outdated_hosts": sync_sum["outdated_hosts"],
+            "pending_policies": sync_sum["pending_policies"],
             "total_policies": len(policies),
             "deny_policies": sum(1 for p in policies if p.get("action") == "deny"),
             "conflict_count": analysis["counts"]["conflict"] + analysis["counts"]["duplicate"],
@@ -390,6 +417,8 @@ def api_dashboard(_: Dict[str, Any] = Depends(require_auth)):
         "drops": drops,
         "analysis_counts": analysis["counts"],
         "drift_list": [h for h in hosts if h.get("health_status") in ("drift", "offline")][:20],
+        "sync_summary": sync_sum,
+        "pending_list": pending_list,
     }
 
 
@@ -450,7 +479,17 @@ def api_delete_env(code: str, user: Dict[str, Any] = Depends(require_roles("admi
 # --- Hosts ---
 @app.get("/api/hosts")
 def api_list_hosts(user: Dict[str, Any] = Depends(require_auth)):
+    allowed_envs = user.get("allowed_envs") or ["*"]
     items = [h for h in db.list_hosts(include_secret=False) if _env_allowed(user, h["env_code"])]
+    sync = runner.compute_sync_status(allowed_envs=allowed_envs)
+    host_sync_map = sync["hosts"]
+    for h in items:
+        hs = host_sync_map.get(h["name"]) or {}
+        h["sync_status"] = hs.get("sync_status", "never_applied")
+        h["needs_apply"] = hs.get("needs_apply", True)
+        h["sync_diff_summary"] = hs.get("diff_summary", "")
+        h["sync_diff"] = hs.get("diff") or {}
+        h["desired_rule_count"] = hs.get("desired_rule_count", 0)
     return {"items": items}
 
 
@@ -546,8 +585,13 @@ def api_hosts_import(req: BatchImportReq, user: Dict[str, Any] = Depends(require
 
 # --- Policies, Reorder & Conflict Analysis ---
 @app.get("/api/policies")
-def api_list_policies(_: Dict[str, Any] = Depends(require_auth)):
-    return {"items": db.list_policies()}
+def api_list_policies(user: Dict[str, Any] = Depends(require_auth)):
+    items = db.list_policies()
+    sync = runner.compute_sync_status(allowed_envs=user.get("allowed_envs"))
+    pol_sync_map = sync["policies"]
+    for p in items:
+        p["deploy_status"] = pol_sync_map.get(str(p["id"])) or {}
+    return {"items": items, "baseline_ssh": sync["baseline_ssh"], "sync_summary": sync["summary"]}
 
 
 @app.get("/api/policies/analyze")
@@ -597,6 +641,7 @@ def api_delete_policy(policy_id: int, user: Dict[str, Any] = Depends(require_rol
 def api_matrix(user: Dict[str, Any] = Depends(require_auth)):
     plan = runner.compile_firewall_plan()
     allowed_envs = user.get("allowed_envs") or ["*"]
+    sync = runner.compute_sync_status(plan=plan, allowed_envs=allowed_envs)
     if "*" in allowed_envs:
         return {
             "envs": plan["envs"],
@@ -604,6 +649,8 @@ def api_matrix(user: Dict[str, Any] = Depends(require_auth)):
             "matrix_deny": plan["matrix_deny"],
             "default_policy": plan["default_policy"],
             "host_preview": plan["host_preview"],
+            "host_sync": sync["hosts"],
+            "sync_summary": sync["summary"],
             "topology": plan["topology"],
         }
     envs_f = [e for e in plan["envs"] if e["code"] in allowed_envs]
@@ -617,6 +664,8 @@ def api_matrix(user: Dict[str, Any] = Depends(require_auth)):
         "matrix_deny": plan["matrix_deny"],
         "default_policy": plan["default_policy"],
         "host_preview": hp_f,
+        "host_sync": sync["hosts"],
+        "sync_summary": sync["summary"],
         "topology": {"envs": envs_f, "nodes": nodes_f, "edges": edges_f},
     }
 

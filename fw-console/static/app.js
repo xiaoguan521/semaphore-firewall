@@ -3,6 +3,9 @@ const state = {
   envs: [],
   hosts: [],
   policies: [],
+  baselineSsh: {},
+  hostSync: {},
+  syncSummary: {},
   analysis: { issues: [], counts: {} },
   zones: [],
   tasks: [],
@@ -20,6 +23,8 @@ const state = {
   hostPreview: {},
   topology: { envs: [], nodes: [], edges: [] },
   activeEnvFilter: 'all',
+  hostSyncFilter: 'all', // all | pending
+  policySyncFilter: 'all', // all | pending | synced | disabled
   activeTopoTab: 'all',
   topoMode: 'host', // host | tier
   topoZoom: 1,
@@ -36,6 +41,37 @@ const ACTION_LABELS = {
 };
 const STATUS_LABELS = { running: '执行中...', success: '成功', failed: '失败' };
 const HEALTH_LABELS = { online: '在线正常', offline: '失联离线', drift: '规则漂移', unknown: '未检测' };
+const SYNC_LABELS = {
+  synced: '✅ 已同步',
+  outdated: '⏳ 有变更待下发',
+  never_applied: '⚠️ 未下发',
+  drift: '⚠️ 规则漂移',
+  unknown_baseline: '❓ 需建立基线',
+};
+const POLICY_HOST_STATUS_LABELS = {
+  synced: '✅ 已生效',
+  outdated: '⏳ 规则已变更待下发',
+  not_applied: '⚠️ 未下发',
+  drift: '⚠️ 主机规则漂移',
+  unknown_baseline: '❓ 升级前基线未知',
+  pending_disable: '⚠️ 已停用但主机仍生效',
+  pending_remove: '⚠️ 已缩减范围但主机仍生效',
+};
+const POLICY_ROLE_LABELS = {
+  dst: '目标端',
+  src_rev: '源端 (双向)',
+  both: '双端 (双向)',
+  stale_active: '已停用待同步',
+  stale_remove: '范围外待撤除',
+};
+const RULE_SYNC_LABELS = {
+  synced: '已生效',
+  added: '🆕 待新增',
+  modified: '✏️ 已变更',
+  not_applied: '⚠️ 未下发',
+  drift: '⚠️ 漂移',
+  unknown_baseline: '❓ 基线未知',
+};
 const CR_LABELS = { pending: '待审批', approved: '已批准待下发', rejected: '已驳回', applied: '已下发生效' };
 const OBJ_TYPE_LABELS = { env: '环境', host: '主机', tag: '标签', zone: '地址簿', any: '任意来源' };
 
@@ -124,6 +160,7 @@ async function loadAll() {
   state.envs = envs.items || [];
   state.hosts = hosts.items || [];
   state.policies = policies.items || [];
+  state.baselineSsh = policies.baseline_ssh || {};
   state.analysis = analysis || { issues: [], counts: {} };
   state.zones = zones.items || [];
   state.tasks = tasks.items || [];
@@ -133,6 +170,8 @@ async function loadAll() {
   state.matrixDeny = matrixData.matrix_deny || {};
   state.defaultPolicy = matrixData.default_policy || state.settings.fw_default_policy || 'accept';
   state.hostPreview = matrixData.host_preview || {};
+  state.hostSync = matrixData.host_sync || {};
+  state.syncSummary = matrixData.sync_summary || policies.sync_summary || {};
   state.topology = matrixData.topology || { envs: [], nodes: [], edges: [] };
   state.dashboard = dash;
   state.changes = changes.items || [];
@@ -153,6 +192,7 @@ async function loadAll() {
     state.auditLogs = [];
   }
 
+  renderGlobalSyncBanner();
   renderDashboard();
   renderHostFilters();
   renderHosts();
@@ -169,19 +209,140 @@ async function loadAll() {
   renderAuditPage();
 }
 
+function navigateToPage(page) {
+  document.querySelectorAll('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.page === page));
+  document.querySelectorAll('.page').forEach((p) => p.classList.toggle('hidden', p.id !== `page-${page}`));
+}
+
+function jumpToPendingHosts() {
+  state.activeEnvFilter = 'all';
+  state.hostSyncFilter = 'pending';
+  renderHostFilters();
+  renderHosts();
+  navigateToPage('hosts');
+}
+
+function formatHostListLabel(hostNames, prefix = '待同步主机') {
+  if (!hostNames || !hostNames.length) return '';
+  const preview = hostNames.slice(0, 5).join(', ');
+  return `${prefix}（共 ${hostNames.length} 台：${preview}${hostNames.length > 5 ? ` 等` : ''}）`;
+}
+
+function applyPendingHosts(hostNames, prefix = '待同步主机') {
+  const uniq = Array.from(new Set(hostNames || [])).filter(Boolean);
+  if (!uniq.length) return toast('当前所有目标主机均已同步，无需下发');
+  confirmApply(uniq.join(','), formatHostListLabel(uniq, prefix));
+}
+
+function checkPendingHosts(hostNames) {
+  const uniq = Array.from(new Set(hostNames || [])).filter(Boolean);
+  if (!uniq.length) return toast('当前没有待同步主机');
+  runTask('check', uniq.join(','));
+}
+
+function applyAllPendingHosts() {
+  const names = (state.syncSummary && state.syncSummary.pending_host_names) || state.hosts.filter((h) => h.needs_apply).map((h) => h.name);
+  applyPendingHosts(names, '全部待同步主机');
+}
+
+function checkAllPendingHosts() {
+  const names = (state.syncSummary && state.syncSummary.pending_host_names) || state.hosts.filter((h) => h.needs_apply).map((h) => h.name);
+  checkPendingHosts(names);
+}
+
+function applyScopedPendingHosts() {
+  const visible = state.activeEnvFilter === 'all' ? state.hosts : state.hosts.filter((h) => h.env_code === state.activeEnvFilter);
+  const names = visible.filter((h) => h.needs_apply).map((h) => h.name);
+  applyPendingHosts(names, state.activeEnvFilter === 'all' ? '全部待同步主机' : `环境 ${state.activeEnvFilter} 待同步主机`);
+}
+
+function renderGlobalSyncBanner() {
+  const s = state.syncSummary || {};
+  const pendingHosts = s.pending_hosts_count || 0;
+  const pendingPolicies = s.pending_policies || 0;
+  const totalHosts = s.total_hosts || state.hosts.length;
+
+  const hBadge = document.getElementById('nav-badge-hosts');
+  if (hBadge) {
+    hBadge.textContent = String(pendingHosts);
+    hBadge.classList.toggle('hidden', pendingHosts === 0);
+  }
+  const pBadge = document.getElementById('nav-badge-policies');
+  if (pBadge) {
+    pBadge.textContent = String(pendingPolicies);
+    pBadge.classList.toggle('hidden', pendingPolicies === 0);
+  }
+
+  const banner = document.getElementById('global-sync-banner');
+  if (banner) {
+    if (pendingHosts > 0) {
+      const parts = [];
+      if (s.never_applied_hosts) parts.push(`未下发 ${s.never_applied_hosts} 台`);
+      if (s.outdated_hosts) parts.push(`有变更待下发 ${s.outdated_hosts} 台`);
+      if (s.drift_hosts) parts.push(`漂移 ${s.drift_hosts} 台`);
+      if (s.unknown_baseline_hosts) parts.push(`需建立基线 ${s.unknown_baseline_hosts} 台`);
+      document.getElementById('global-sync-text').textContent = `共 ${pendingHosts}/${totalHosts} 台待同步（${parts.join(' · ') || '存在差异'}），涉及 ${pendingPolicies} 条未完全同步策略`;
+      const btn = document.getElementById('btn-global-apply-pending');
+      if (btn) btn.textContent = `🚀 一键下发待同步 (${pendingHosts} 台)`;
+      banner.classList.remove('hidden');
+    } else {
+      banner.classList.add('hidden');
+    }
+  }
+
+  const polBtn = document.getElementById('btn-policies-apply-pending');
+  if (polBtn) {
+    if (pendingHosts > 0) {
+      polBtn.textContent = `🚀 下发待同步主机 (${pendingHosts} 台)`;
+      polBtn.className = 'btn btn-danger';
+      polBtn.disabled = false;
+    } else {
+      polBtn.textContent = totalHosts > 0 ? `✅ 全部已同步 (${totalHosts} 台)` : '🚀 下发待同步主机';
+      polBtn.className = 'btn btn-default';
+      polBtn.disabled = true;
+    }
+  }
+}
+
 // --- Dashboard ---
 function renderDashboard() {
   const d = state.dashboard;
   if (!d) return;
   const k = d.kpi;
+  const pendingHosts = k.pending_hosts ?? 0;
+  const syncedHosts = k.synced_hosts ?? 0;
+  const pendingPols = k.pending_policies ?? 0;
   document.getElementById('dash-kpis').innerHTML = `
     <div class="kpi-card"><div class="kpi-label">纳管服务器</div><div class="kpi-value">${k.total_hosts}</div><div class="kpi-sub">在线 ${k.online_hosts} 台</div></div>
+    <div class="kpi-card kpi-clickable ${pendingHosts ? 'kpi-warn' : 'kpi-ok'}" onclick="jumpToPendingHosts()" title="点击查看待同步主机清单"><div class="kpi-label">策略同步状态</div><div class="kpi-value">${syncedHosts} / ${k.total_hosts}</div><div class="kpi-sub">${pendingHosts ? `待下发 ${pendingHosts} 台 · 未同步策略 ${pendingPols} 条` : '✅ 全部主机已同步最新策略'}</div></div>
     <div class="kpi-card ${k.drift_hosts || k.offline_hosts ? 'kpi-danger' : 'kpi-ok'}"><div class="kpi-label">漂移 / 失联主机</div><div class="kpi-value">${k.drift_hosts + k.offline_hosts}</div><div class="kpi-sub">漂移 ${k.drift_hosts} · 失联 ${k.offline_hosts}</div></div>
     <div class="kpi-card"><div class="kpi-label">访问策略总数</div><div class="kpi-value">${k.total_policies}</div><div class="kpi-sub">显式 DENY ${k.deny_policies} 条</div></div>
     <div class="kpi-card ${k.conflict_count ? 'kpi-warn' : 'kpi-ok'}"><div class="kpi-label">冲突 / 重复 / 孤儿</div><div class="kpi-value">${k.conflict_count + k.orphan_count}</div><div class="kpi-sub">零命中(僵尸) ${k.zombie_count} 条</div></div>
     <div class="kpi-card ${k.drops_24h ? 'kpi-danger' : ''}"><div class="kpi-label">24h 拦截次数</div><div class="kpi-value">${k.drops_24h}</div><div class="kpi-sub">来自 DROP 日志聚合</div></div>
     <div class="kpi-card ${k.pending_changes ? 'kpi-warn' : ''}"><div class="kpi-label">待审批变更单</div><div class="kpi-value">${k.pending_changes}</div><div class="kpi-sub">风控双人复核</div></div>
   `;
+
+  const pl = d.pending_list || [];
+  const dashPendingBtn = document.getElementById('dash-btn-apply-pending');
+  if (dashPendingBtn) {
+    dashPendingBtn.classList.toggle('hidden', pl.length === 0);
+    dashPendingBtn.textContent = `🚀 一键下发全部待同步 (${pendingHosts} 台)`;
+  }
+  document.getElementById('dash-pending-list').innerHTML = pl.length
+    ? pl.map((h) => `
+      <div class="topo-detail-item" style="align-items:center;">
+        <span>
+          <span class="badge badge-${esc(h.sync_status)}">${SYNC_LABELS[h.sync_status] || esc(h.sync_status)}</span>
+          ${envBadge(h.env_code)}
+          <strong>${esc(h.name)}</strong> <code>${esc(h.ip)}</code>
+        </span>
+        <span style="display:inline-flex; align-items:center; gap:8px; flex-wrap:wrap; justify-content:flex-end;">
+          <span class="muted">${esc(h.diff_summary)}</span>
+          <button class="btn btn-default btn-xs" onclick="openHostPreview('${escJs(h.name)}')">看差异</button>
+          <button class="btn btn-danger btn-xs" onclick="confirmApply('${escJs(h.name)}')">下发</button>
+        </span>
+      </div>`).join('')
+    : '<div class="muted" style="padding:8px 0;">✅ 所有纳管服务器的策略均已与当前控制台配置完全同步，无遗漏或待下发主机。</div>';
 
   const renderBars = (items, labelFn, danger = false) => {
     if (!items || !items.length) return '<div class="muted" style="padding:12px 0;">暂无真实拦截数据（规则下发后，可通过「全量审计」或定时只读审计自动采集）</div>';
@@ -201,7 +362,7 @@ function renderDashboard() {
   document.getElementById('dash-env-health').innerHTML = (d.env_summary || []).map((e) => `
     <div class="topo-detail-item">
       <span>${envBadge(e.code)} <strong>${e.total}</strong> 台</span>
-      <span class="muted">在线 ${e.online} · 漂移 <strong style="color:#b45309">${e.drift}</strong> · 失联 <strong style="color:#dc2626">${e.offline}</strong></span>
+      <span class="muted">已同步 <strong style="color:#15803d">${e.synced ?? 0}</strong> · 待下发 <strong style="color:#d97706">${e.pending ?? 0}</strong> · 在线 ${e.online} · 漂移 <strong style="color:#b45309">${e.drift}</strong> · 失联 <strong style="color:#dc2626">${e.offline}</strong></span>
     </div>
   `).join('') || '<div class="muted">暂无环境</div>';
 
@@ -219,13 +380,14 @@ async function checkOfflineAndExport() {
     const st = await api('/api/offline/status');
     const lines = [
       `纳管服务器：${st.total_hosts} 台（在线 ${st.online_hosts} 台）`,
+      `策略待下发服务器：${st.pending_hosts ?? 0} 台`,
       `正在执行任务：${st.running_tasks} 个`,
       `未执行变更单：${st.pending_changes} 张`,
     ];
     if (st.warnings && st.warnings.length) {
       lines.push('', '⚠️ 注意：', ...st.warnings.map((w) => `- ${w}`));
     } else {
-      lines.push('', '✅ 当前没有运行中的任务，可以安全下线控制台（docker compose down）。');
+      lines.push('', '✅ 当前没有运行中的任务且策略全部已同步，可以安全下线控制台（docker compose down）。');
     }
     lines.push('', '是否立即下载数据库一致性备份文件（.db）？', '提醒：同时请单独保管好 .env 文件里的加密密钥。');
     if (confirm(lines.join('\n'))) {
@@ -263,19 +425,26 @@ function getSelectedHostNames() {
 
 function updateScopedButtons() {
   const sel = getSelectedHostNames();
+  const envScoped = state.activeEnvFilter === 'all' ? state.hosts : state.hosts.filter((h) => h.env_code === state.activeEnvFilter);
+  const pendingInScope = envScoped.filter((h) => h.needs_apply);
   const scopeLabel = sel.length
     ? `选中 (${sel.length})`
     : (state.activeEnvFilter === 'all'
       ? `全部 (${state.hosts.length})`
-      : `当前环境 (${state.hosts.filter((h) => h.env_code === state.activeEnvFilter).length})`);
+      : `当前环境 (${envScoped.length})`);
   const dBtn = document.getElementById('btn-scoped-discover');
   const pBtn = document.getElementById('btn-scoped-probe');
   const cBtn = document.getElementById('btn-scoped-check');
   const aBtn = document.getElementById('btn-scoped-apply');
+  const pendBtn = document.getElementById('btn-apply-pending-hosts');
   if (dBtn) dBtn.textContent = `🔍 摸底${scopeLabel}`;
   if (pBtn) pBtn.textContent = `📡 探测${scopeLabel}`;
   if (cBtn) cBtn.textContent = `📋 检查${scopeLabel}`;
   if (aBtn) aBtn.textContent = `🚀 下发${scopeLabel}`;
+  if (pendBtn) {
+    pendBtn.textContent = `⚡ 仅下发待同步 (${pendingInScope.length})`;
+    pendBtn.classList.toggle('hidden', pendingInScope.length === 0);
+  }
 }
 
 function toggleAllHosts(checked) {
@@ -294,10 +463,14 @@ function renderHostFilters() {
   const wrap = document.getElementById('host-env-filters');
   const pills = [{ code: 'all', label: `全部环境 (${state.hosts.length})` }];
   state.envs.forEach((e) => pills.push({ code: e.code, label: `${e.name} (${e.host_count})` }));
-  wrap.innerHTML = pills.map((p) => `<button class="filter-pill ${state.activeEnvFilter === p.code ? 'active' : ''}" onclick="setEnvFilter('${escJs(p.code)}')">${esc(p.label)}</button>`).join('');
+  const envScoped = state.activeEnvFilter === 'all' ? state.hosts : state.hosts.filter((h) => h.env_code === state.activeEnvFilter);
+  const pendCnt = envScoped.filter((h) => h.needs_apply).length;
+  wrap.innerHTML = pills.map((p) => `<button class="filter-pill ${state.activeEnvFilter === p.code ? 'active' : ''}" onclick="setEnvFilter('${escJs(p.code)}')">${esc(p.label)}</button>`).join('')
+    + `<button class="filter-pill ${state.hostSyncFilter === 'pending' ? 'active' : ''}" style="${state.hostSyncFilter === 'pending' ? 'background:#d97706;border-color:#d97706;' : (pendCnt ? 'border-color:#f59e0b;color:#b45309;' : '')}" onclick="toggleHostPendingFilter()">⏳ 仅看待同步 (${pendCnt})</button>`;
 }
 
 function setEnvFilter(code) { state.activeEnvFilter = code; renderHostFilters(); renderHosts(); }
+function toggleHostPendingFilter() { state.hostSyncFilter = state.hostSyncFilter === 'pending' ? 'all' : 'pending'; renderHostFilters(); renderHosts(); }
 
 function renderHostDatalist() {
   const dl = document.getElementById('host-ip-list');
@@ -306,16 +479,29 @@ function renderHostDatalist() {
 }
 
 function renderHosts() {
-  const list = state.activeEnvFilter === 'all' ? state.hosts : state.hosts.filter((h) => h.env_code === state.activeEnvFilter);
+  let list = state.activeEnvFilter === 'all' ? state.hosts : state.hosts.filter((h) => h.env_code === state.activeEnvFilter);
+  if (state.hostSyncFilter === 'pending') {
+    list = list.filter((h) => h.needs_apply);
+  }
   const tbody = document.getElementById('hosts-tbody');
   const empty = document.getElementById('hosts-empty');
   const allCb = document.getElementById('host-check-all');
   if (allCb) allCb.checked = false;
-  if (!list.length) { tbody.innerHTML = ''; empty.classList.remove('hidden'); updateScopedButtons(); return; }
+  if (!list.length) {
+    tbody.innerHTML = '';
+    empty.textContent = state.hostSyncFilter === 'pending' ? '✅ 当前筛选环境下所有服务器均已同步最新策略，无待下发主机。' : '暂无服务器，请点击右上角添加或批量导入。';
+    empty.classList.remove('hidden');
+    updateScopedButtons();
+    return;
+  }
   empty.classList.add('hidden');
   tbody.innerHTML = list.map((h) => {
     const tags = (h.tags || []).map((t) => `<span class="tag">${esc(t)}</span>`).join('') || '<span class="muted">-</span>';
     const hs = h.health_status || 'unknown';
+    const syncSt = h.sync_status || 'never_applied';
+    const appliedMeta = h.applied_at
+      ? `<div class="muted">上次下发 ${fmtTime(h.applied_at)}${h.applied_task_id ? ` · <button class="link-btn" onclick="openLogDrawer(${h.applied_task_id})">#${h.applied_task_id}</button>` : ''}</div>`
+      : '';
     return `
       <tr>
         <td><input type="checkbox" class="host-cb" value="${esc(h.name)}" onchange="updateScopedButtons()" /></td>
@@ -323,6 +509,11 @@ function renderHosts() {
         <td>${envBadge(h.env_code)}</td>
         <td><code>${esc(h.ip)}:${h.ssh_port}</code></td>
         <td><span class="badge badge-${hs}">${HEALTH_LABELS[hs] || hs}</span>${h.drift_detail ? `<div class="muted">${esc(h.drift_detail)}</div>` : ''}</td>
+        <td>
+          <span class="badge badge-${esc(syncSt)}" style="cursor:pointer;" onclick="openHostPreview('${escJs(h.name)}')" title="点击查看此主机策略同步详情">${SYNC_LABELS[syncSt] || esc(syncSt)}</span>
+          ${h.sync_diff_summary && syncSt !== 'synced' ? `<div class="muted">${esc(h.sync_diff_summary)}</div>` : ''}
+          ${appliedMeta}
+        </td>
         <td>${tags}</td>
         <td><span class="muted">${esc(h.last_info || '未摸底')}</span></td>
         <td>
@@ -345,19 +536,65 @@ function renderHosts() {
 function openHostPreview(hostName) {
   document.getElementById('preview-title').textContent = `主机「${hostName}」最终生效入站规则`;
   const rules = state.hostPreview[hostName] || [];
+  const hsync = state.hostSync[hostName] || {};
+  const ruleStatuses = hsync.rule_statuses || {};
+  const syncSt = hsync.sync_status || 'never_applied';
+
+  const banner = document.getElementById('preview-sync-banner');
+  if (banner) {
+    banner.className = `alert ${syncSt === 'synced' ? 'alert-ok' : (syncSt === 'drift' || syncSt === 'never_applied' ? 'alert-danger' : 'alert-warn')}`;
+    const lastTxt = hsync.applied_at
+      ? `上次下发：${fmtTime(hsync.applied_at)}${hsync.applied_task_id ? `（<button class="link-btn" onclick="openLogDrawer(${hsync.applied_task_id})">任务 #${hsync.applied_task_id}</button>）` : ''}`
+      : '尚未执行过规则下发';
+    const baseCh = (hsync.diff && hsync.diff.base_changed && hsync.diff.base_changed.length)
+      ? `<div class="muted" style="margin-top:4px;">基础配置变更：${esc(hsync.diff.base_changed.join('；'))}</div>`
+      : '';
+    banner.innerHTML = `<strong>${SYNC_LABELS[syncSt] || esc(syncSt)}</strong> — ${esc(hsync.diff_summary || '')}<div class="muted" style="margin-top:3px;">${lastTxt}</div>${baseCh}`;
+    banner.classList.remove('hidden');
+  }
+
+  const applyBtn = document.getElementById('preview-apply-btn');
+  if (applyBtn) {
+    applyBtn.classList.toggle('hidden', !hsync.needs_apply);
+    applyBtn.onclick = () => {
+      closeModal('preview-modal');
+      confirmApply(hostName);
+    };
+  }
+
   document.getElementById('preview-tbody').innerHTML = rules.map((r) => {
     const portTxt = (r.ports || []).length ? `${r.proto.toUpperCase()} : ${r.ports.join(', ')}` : `${r.proto.toUpperCase()} (全部)`;
     const act = (r.action || 'allow').toLowerCase();
     const cidrs = (r.resolved_cidrs || []).map((c) => `<span class="cidr-pill">${esc(c)}</span>`).join(' ');
+    let rSt = syncSt === 'synced' ? 'synced' : (syncSt === 'never_applied' ? 'not_applied' : (syncSt === 'drift' ? 'drift' : (syncSt === 'unknown_baseline' ? 'unknown_baseline' : 'synced')));
+    if (r.policy_id != null && ruleStatuses[String(r.policy_id)]) {
+      rSt = ruleStatuses[String(r.policy_id)];
+    } else if (r.name === 'ssh-from-mgmt' && hsync.diff && (hsync.diff.base_changed || []).some((x) => x.includes('mgmt_net') || x.includes('SSH'))) {
+      rSt = 'modified';
+    }
     return `
       <tr>
         <td><strong>${esc(r.desc || r.name)}</strong><div class="muted">${esc(r.name)}</div></td>
+        <td><span class="badge badge-${esc(rSt)}">${RULE_SYNC_LABELS[rSt] || esc(rSt)}</span></td>
         <td><span class="badge badge-${act}">${act.toUpperCase()}</span></td>
         <td><code>${esc(portTxt)}</code></td>
         <td><div class="cidr-list">${cidrs || '-'}</div></td>
       </tr>
     `;
   }).join('');
+
+  const removedWrap = document.getElementById('preview-removed-wrap');
+  const removed = (hsync.diff && hsync.diff.removed) || [];
+  if (removedWrap) {
+    if (removed.length) {
+      removedWrap.innerHTML = `<strong>🗑️ 以下 ${removed.length} 条策略在控制台中已删除/停用或移出目标，但当前主机 nftables 中仍生效（重新下发后将自动移除）：</strong>`
+        + `<div style="margin-top:6px;">${removed.map((x) => `<span class="tag tag-gray">[${esc((x.action || 'allow').toUpperCase())}] ${esc(x.name)}</span>`).join(' ')}</div>`;
+      removedWrap.classList.remove('hidden');
+    } else {
+      removedWrap.classList.add('hidden');
+    }
+  }
+
   document.getElementById('preview-modal').classList.remove('hidden');
 }
 
@@ -515,14 +752,81 @@ function analyzeAndShow() {
   bar.classList.remove('hidden');
 }
 
+function renderPolicySyncFilters() {
+  const wrap = document.getElementById('policy-sync-filters');
+  if (!wrap) return;
+  const allCnt = state.policies.length;
+  const pendCnt = state.policies.filter((p) => (p.deploy_status?.pending_count || 0) > 0).length;
+  const syncedCnt = state.policies.filter((p) => p.enabled && p.deploy_status?.status === 'synced').length;
+  const disCnt = state.policies.filter((p) => !p.enabled).length;
+  const pills = [
+    { key: 'all', label: `全部策略 (${allCnt})` },
+    { key: 'pending', label: `⏳ 待下发 / 未同步 (${pendCnt})`, warn: pendCnt > 0 },
+    { key: 'synced', label: `✅ 已全部下发 (${syncedCnt})` },
+    { key: 'disabled', label: `已停用 (${disCnt})` },
+  ];
+  wrap.innerHTML = pills.map((it) => {
+    const active = state.policySyncFilter === it.key;
+    const style = active && it.key === 'pending'
+      ? 'background:#d97706;border-color:#d97706;'
+      : (!active && it.warn ? 'border-color:#f59e0b;color:#b45309;' : '');
+    return `<button class="filter-pill ${active ? 'active' : ''}" style="${style}" onclick="setPolicySyncFilter('${it.key}')">${esc(it.label)}</button>`;
+  }).join('');
+}
+
+function setPolicySyncFilter(key) {
+  state.policySyncFilter = key;
+  renderPolicies();
+}
+
+function renderPolicyDeployCell(p) {
+  const ds = p.deploy_status || {};
+  const st = ds.status || (p.enabled ? 'not_applied' : 'disabled');
+  const total = ds.total_targets || 0;
+  const synced = ds.synced_count || 0;
+  const pend = ds.pending_count || 0;
+  const stale = ds.stale_count || 0;
+  let pillText = '';
+  if (st === 'synced') pillText = `✅ 已下发 ${synced}/${total} 台`;
+  else if (st === 'partial') pillText = `⏳ 已下发 ${synced}/${total} 台 · ${pend} 待同步`;
+  else if (st === 'outdated') pillText = stale > 0 && synced === total ? `⏳ ${stale} 台待撤除` : `⏳ 有变更待下发 (${pend} 台)`;
+  else if (st === 'not_applied') pillText = `⚠️ 未下发 0/${total} 台`;
+  else if (st === 'drift') pillText = `⚠️ 主机漂移 (${ds.drift_count || pend} 台)`;
+  else if (st === 'orphan') pillText = '⚪ 无匹配主机 (0)';
+  else if (st === 'pending_disable') pillText = `⚠️ 已停用 · ${stale} 台仍生效`;
+  else pillText = '已停用';
+
+  const hosts = ds.hosts || [];
+  const chips = hosts.slice(0, 3).map((h) => {
+    const cls = h.status === 'synced' ? 'chip-ok' : ((h.status === 'outdated' || h.status === 'unknown_baseline') ? 'chip-warn' : 'chip-err');
+    const icon = h.status === 'synced' ? '✓' : '!';
+    return `<span class="mini-host-chip ${cls}" title="${esc(h.name)} (${esc(h.ip)}) — ${esc(POLICY_HOST_STATUS_LABELS[h.status] || h.status)}">${icon} ${esc(h.name)}</span>`;
+  }).join('');
+  const more = hosts.length > 3 ? `<span class="mini-host-chip">+${hosts.length - 3} 台</span>` : '';
+
+  return `
+    <div>
+      <button type="button" class="deploy-pill deploy-pill-${esc(st)}" onclick="openPolicyDeployModal(${p.id})" title="点击查看受此策略影响的所有服务器及下发状态">${esc(pillText)}</button>
+      ${hosts.length ? `<div class="mini-host-chips">${chips}${more}</div>` : ''}
+    </div>
+  `;
+}
+
 function renderPolicies() {
+  renderPolicySyncFilters();
   const tbody = document.getElementById('policies-tbody');
   const empty = document.getElementById('policies-empty');
   empty.classList.add('hidden');
 
   const mgmtZone = state.zones.find((z) => z.name === 'mgmt_net');
   const mgmtCidrs = mgmtZone && mgmtZone.cidrs && mgmtZone.cidrs.length ? mgmtZone.cidrs.join(', ') : '未配置';
-  const baseRow = `
+  const bSsh = state.baselineSsh || {};
+  const bTot = bSsh.total_targets ?? state.hosts.length;
+  const bSync = bSsh.synced_count ?? 0;
+  const bPend = bSsh.pending_count ?? 0;
+  const bCls = bTot === 0 ? 'orphan' : (bPend === 0 ? 'synced' : (bSync > 0 ? 'partial' : 'not_applied'));
+  const bTxt = bTot === 0 ? '无主机' : (bPend === 0 ? `✅ 已下发 ${bSync}/${bTot} 台` : `⏳ 已下发 ${bSync}/${bTot} 台 · ${bPend} 待同步`);
+  const baseRow = state.policySyncFilter === 'all' ? `
     <tr style="background:#f8fafc;">
       <td><code>#0</code> <span class="tag tag-gray">内置</span></td>
       <td><input type="checkbox" checked disabled /></td>
@@ -530,24 +834,34 @@ function renderPolicies() {
       <td><strong>基线：管理网段 SSH 放行</strong><div class="muted">永远排在最前，防止管理锁死（来源：${esc(mgmtCidrs)}）</div></td>
       <td><div class="flow-pill"><span class="tag">地址簿: mgmt_net</span> <span class="arrow-oneway">──▶ 单向</span> <span class="tag tag-gray">全部主机</span></div></td>
       <td><code>TCP : 各机SSH端口</code></td>
+      <td><button type="button" class="deploy-pill deploy-pill-${bCls}" onclick="openBaselineDeployModal()">${esc(bTxt)}</button></td>
       <td><span class="muted">内置</span></td>
       <td><button class="btn btn-default btn-xs" onclick="openZoneModal('mgmt_net')">编辑 mgmt_net</button></td>
     </tr>
-  `;
+  ` : '';
 
-  const customRows = state.policies.map((p, idx) => {
+  const filteredPolicies = state.policies.filter((p) => {
+    if (state.policySyncFilter === 'pending') return (p.deploy_status?.pending_count || 0) > 0;
+    if (state.policySyncFilter === 'synced') return p.enabled && p.deploy_status?.status === 'synced';
+    if (state.policySyncFilter === 'disabled') return !p.enabled;
+    return true;
+  });
+
+  const customRows = filteredPolicies.map((p) => {
+    const idx = state.policies.findIndex((x) => x.id === p.id);
     const act = p.action || 'allow';
     const arrow = p.direction === 'bidirectional' ? '<span class="arrow-bi">⇄ 双向</span>' : '<span class="arrow-oneway">──▶ 单向</span>';
     const sameTag = p.same_env_only ? '<span class="tag tag-gray">仅同环境</span>' : '';
     const ports = (p.ports || []).length ? `${p.proto.toUpperCase()} : ${p.ports.join(', ')}` : `${p.proto.toUpperCase()} (全部)`;
     const hits = p.hit_count || 0;
     const hitBadge = hits > 0 ? `<span class="badge badge-online">${hits.toLocaleString()}</span>` : '<span class="badge badge-unknown">0 (待采/僵尸)</span>';
+    const hasPending = (p.deploy_status?.pending_count || 0) > 0;
     return `
-      <tr style="${p.enabled ? '' : 'opacity:0.5;'}">
+      <tr style="${p.enabled ? '' : 'opacity:0.65;'}">
         <td>
           <div class="prio-cell">
             <code>#${p.priority}</code>
-            <button class="btn btn-default btn-xs" ${idx === 0 ? 'disabled' : ''} onclick="movePolicy(${idx}, -1)">↑</button>
+            <button class="btn btn-default btn-xs" ${idx <= 0 ? 'disabled' : ''} onclick="movePolicy(${idx}, -1)">↑</button>
             <button class="btn btn-default btn-xs" ${idx === state.policies.length - 1 ? 'disabled' : ''} onclick="movePolicy(${idx}, 1)">↓</button>
           </div>
         </td>
@@ -556,9 +870,11 @@ function renderPolicies() {
         <td><strong>${esc(p.name)}</strong>${p.description ? `<div class="muted">${esc(p.description)}</div>` : ''}</td>
         <td><div class="flow-pill">${fmtObj(p.src_type, p.src_value)} ${arrow} ${fmtObj(p.dst_type, p.dst_value)} ${sameTag}</div></td>
         <td><code>${esc(ports)}</code></td>
+        <td>${renderPolicyDeployCell(p)}</td>
         <td>${hitBadge}</td>
         <td>
           <div class="ops-cell">
+            <button class="btn ${hasPending ? 'btn-danger' : 'btn-default'} btn-xs" onclick="openPolicyDeployModal(${p.id})">${hasPending ? '🚀 下发' : '详情'}</button>
             <button class="btn btn-default btn-xs" onclick="openPolicyModal(${p.id})">编辑</button>
             <button class="btn btn-default btn-xs" onclick="deletePolicy(${p.id})">删除</button>
           </div>
@@ -568,7 +884,7 @@ function renderPolicies() {
   }).join('');
 
   const isAccept = (state.defaultPolicy || 'accept') === 'accept';
-  const intraRows = isAccept ? '' : state.envs.filter((e) => e.intra_allow_all).map((e) => `
+  const intraRows = (isAccept || state.policySyncFilter !== 'all') ? '' : state.envs.filter((e) => e.intra_allow_all).map((e) => `
     <tr style="background:#f8fafc;">
       <td><code>#9999</code> <span class="tag tag-gray">内置</span></td>
       <td><input type="checkbox" checked disabled /></td>
@@ -576,12 +892,13 @@ function renderPolicies() {
       <td><strong>环境内默认互通：${esc(e.name)}</strong><div class="muted">由「环境与隔离域」开关自动生成</div></td>
       <td><div class="flow-pill">${envBadge(e.code)} <span class="arrow-bi">⇄ 双向</span> ${envBadge(e.code)}</div></td>
       <td><code>ANY (全部)</code></td>
+      <td><span class="muted">随环境主机同步</span></td>
       <td><span class="muted">内置</span></td>
       <td><button class="btn btn-default btn-xs" onclick="openEnvModal('${escJs(e.code)}')">调整开关</button></td>
     </tr>
   `).join('');
 
-  const endRow = isAccept ? `
+  const endRow = state.policySyncFilter !== 'all' ? '' : (isAccept ? `
     <tr style="background:#f0fdf4;">
       <td><code>#END</code> <span class="tag tag-gray">兜底</span></td>
       <td><input type="checkbox" checked disabled /></td>
@@ -589,6 +906,7 @@ function renderPolicies() {
       <td><strong>默认放行所有未匹配入站（隔离模式）</strong><div class="muted">nftables input 链 policy accept；仅拦截上方启用的 DENY 规则与应急封 IP（公共基础服务/K8s/同环境默认互通）</div></td>
       <td><div class="flow-pill"><span class="tag tag-gray">任意来源 (any)</span> <span class="arrow-oneway">──▶</span> <span class="tag tag-gray">全部主机</span></div></td>
       <td><code>ANY (全部)</code></td>
+      <td><span class="muted">随全量主机同步</span></td>
       <td><span class="muted">兜底</span></td>
       <td><span class="muted">上方切换模式</span></td>
     </tr>
@@ -600,12 +918,152 @@ function renderPolicies() {
       <td><strong>默认拒绝所有未匹配入站（严格白名单模式）</strong><div class="muted">nftables input 链 policy drop；未命中上方任何放行规则的流量一律丢弃并限速记日志</div></td>
       <td><div class="flow-pill"><span class="tag tag-gray">任意来源 (any)</span> <span class="arrow-oneway">──▶</span> <span class="tag tag-gray">全部主机</span></div></td>
       <td><code>ANY (全部)</code></td>
+      <td><span class="muted">随全量主机同步</span></td>
       <td><span class="muted">兜底</span></td>
       <td><span class="muted">上方切换模式</span></td>
     </tr>
-  `;
+  `);
+
+  if (state.policySyncFilter !== 'all' && !filteredPolicies.length) {
+    tbody.innerHTML = '';
+    empty.textContent = state.policySyncFilter === 'pending' ? '✅ 当前所有策略均已全部同步下发，无遗漏主机。' : '当前筛选条件下暂无策略。';
+    empty.classList.remove('hidden');
+    return;
+  }
 
   tbody.innerHTML = baseRow + customRows + intraRows + endRow;
+}
+
+function openPolicyDeployModal(policyId) {
+  const p = state.policies.find((x) => x.id === policyId);
+  if (!p) return;
+  const ds = p.deploy_status || {};
+  const hosts = ds.hosts || [];
+  const pendingHosts = ds.pending_hosts || [];
+  const allTargets = ds.all_target_hosts || [];
+
+  document.getElementById('pdeploy-title').textContent = `策略「${p.name}」下发覆盖详情`;
+  const sumEl = document.getElementById('pdeploy-summary');
+  if (!p.enabled) {
+    sumEl.className = `alert ${ds.stale_count ? 'alert-warn' : 'alert-info'}`;
+    sumEl.innerHTML = ds.stale_count
+      ? `<strong>⚠️ 策略已在控制台停用，但以下 ${ds.stale_count} 台服务器仍生效中</strong> — 请点击下方按钮重新下发这些主机以清除旧规则。`
+      : '<strong>已停用</strong> — 当前没有任何服务器运行此策略。';
+  } else {
+    sumEl.className = `alert ${pendingHosts.length ? 'alert-warn' : 'alert-ok'}`;
+    const bits = [
+      `覆盖主机 <strong>${ds.total_targets || 0}</strong> 台`,
+      `✅ 已生效 <strong>${ds.synced_count || 0}</strong> 台`,
+    ];
+    if (ds.outdated_count) bits.push(`⏳ 有变更待下发 <strong>${ds.outdated_count}</strong> 台`);
+    if (ds.not_applied_count) bits.push(`⚠️ 未下发 <strong>${ds.not_applied_count}</strong> 台`);
+    if (ds.drift_count) bits.push(`⚠️ 漂移 <strong>${ds.drift_count}</strong> 台`);
+    if (ds.unknown_baseline_count) bits.push(`❓ 基线未知 <strong>${ds.unknown_baseline_count}</strong> 台`);
+    if (ds.stale_count) bits.push(`🗑️ 范围外待撤除 <strong>${ds.stale_count}</strong> 台`);
+    sumEl.innerHTML = bits.join(' &nbsp;·&nbsp; ');
+  }
+
+  const tbody = document.getElementById('pdeploy-tbody');
+  const empty = document.getElementById('pdeploy-empty');
+  if (!hosts.length) {
+    tbody.innerHTML = '';
+    empty.classList.remove('hidden');
+  } else {
+    empty.classList.add('hidden');
+    tbody.innerHTML = hosts.map((h) => {
+      const timeTxt = h.applied_at
+        ? `${fmtTime(h.applied_at)}${h.applied_task_id ? ` · <button class="link-btn" onclick="openLogDrawer(${h.applied_task_id})">任务 #${h.applied_task_id}</button>` : ''}`
+        : '<span class="muted">从未下发</span>';
+      return `
+        <tr>
+          <td><strong>${esc(h.name)}</strong></td>
+          <td>${envBadge(h.env_code)}</td>
+          <td><code>${esc(h.ip)}</code></td>
+          <td><span class="tag tag-gray">${esc(POLICY_ROLE_LABELS[h.role] || h.role)}</span></td>
+          <td><span class="badge badge-${esc(h.status)}">${POLICY_HOST_STATUS_LABELS[h.status] || esc(h.status)}</span></td>
+          <td>${timeTxt}</td>
+          <td>
+            <div class="ops-cell">
+              <button class="btn btn-default btn-xs" onclick="runTask('check', '${escJs(h.name)}')">检查</button>
+              <button class="btn ${h.status === 'synced' ? 'btn-default' : 'btn-danger'} btn-xs" onclick="closeModal('policy-deploy-modal'); confirmApply('${escJs(h.name)}')">${h.status === 'synced' ? '重推' : '下发'}</button>
+            </div>
+          </td>
+        </tr>
+      `;
+    }).join('');
+  }
+
+  const btnCheck = document.getElementById('pdeploy-btn-check');
+  const btnAll = document.getElementById('pdeploy-btn-apply-all');
+  const btnPend = document.getElementById('pdeploy-btn-apply-pending');
+
+  btnCheck.classList.toggle('hidden', pendingHosts.length === 0);
+  btnCheck.textContent = `📋 检查待同步 Diff (${pendingHosts.length} 台)`;
+  btnCheck.onclick = () => { closeModal('policy-deploy-modal'); checkPendingHosts(pendingHosts); };
+
+  btnAll.classList.toggle('hidden', allTargets.length === 0 || pendingHosts.length === allTargets.length);
+  btnAll.textContent = `🔄 重推全部目标主机 (${allTargets.length} 台)`;
+  btnAll.onclick = () => { closeModal('policy-deploy-modal'); applyPendingHosts(allTargets, `策略「${p.name}」全部目标主机`); };
+
+  btnPend.classList.toggle('hidden', pendingHosts.length === 0);
+  btnPend.textContent = !p.enabled
+    ? `🚀 同步停用 (${pendingHosts.length} 台)`
+    : `🚀 一键下发待同步主机 (${pendingHosts.length} 台)`;
+  btnPend.onclick = () => { closeModal('policy-deploy-modal'); applyPendingHosts(pendingHosts, `策略「${p.name}」待同步主机`); };
+
+  document.getElementById('policy-deploy-modal').classList.remove('hidden');
+}
+
+function openBaselineDeployModal() {
+  const bSsh = state.baselineSsh || {};
+  const pendingSet = new Set(bSsh.pending_hosts || []);
+  document.getElementById('pdeploy-title').textContent = '基线策略「管理网段 SSH 放行 (mgmt_net)」覆盖详情';
+  const sumEl = document.getElementById('pdeploy-summary');
+  sumEl.className = `alert ${pendingSet.size ? 'alert-warn' : 'alert-ok'}`;
+  sumEl.innerHTML = `全部纳管主机 <strong>${state.hosts.length}</strong> 台 &nbsp;·&nbsp; ✅ 已同步 <strong>${bSsh.synced_count || 0}</strong> 台 &nbsp;·&nbsp; ⏳ 待同步 <strong>${pendingSet.size}</strong> 台`;
+
+  const tbody = document.getElementById('pdeploy-tbody');
+  const empty = document.getElementById('pdeploy-empty');
+  if (!state.hosts.length) {
+    tbody.innerHTML = '';
+    empty.classList.remove('hidden');
+  } else {
+    empty.classList.add('hidden');
+    tbody.innerHTML = state.hosts.map((h) => {
+      const st = pendingSet.has(h.name) ? (h.sync_status === 'drift' ? 'drift' : (h.sync_status === 'never_applied' ? 'not_applied' : 'outdated')) : 'synced';
+      const timeTxt = h.applied_at
+        ? `${fmtTime(h.applied_at)}${h.applied_task_id ? ` · <button class="link-btn" onclick="openLogDrawer(${h.applied_task_id})">任务 #${h.applied_task_id}</button>` : ''}`
+        : '<span class="muted">从未下发</span>';
+      return `
+        <tr>
+          <td><strong>${esc(h.name)}</strong></td>
+          <td>${envBadge(h.env_code)}</td>
+          <td><code>${esc(h.ip)}:${h.ssh_port}</code></td>
+          <td><span class="tag tag-gray">全局基线</span></td>
+          <td><span class="badge badge-${esc(st)}">${POLICY_HOST_STATUS_LABELS[st] || esc(st)}</span></td>
+          <td>${timeTxt}</td>
+          <td>
+            <div class="ops-cell">
+              <button class="btn btn-default btn-xs" onclick="runTask('check', '${escJs(h.name)}')">检查</button>
+              <button class="btn ${st === 'synced' ? 'btn-default' : 'btn-danger'} btn-xs" onclick="closeModal('policy-deploy-modal'); confirmApply('${escJs(h.name)}')">${st === 'synced' ? '重推' : '下发'}</button>
+            </div>
+          </td>
+        </tr>
+      `;
+    }).join('');
+  }
+  const pendArr = Array.from(pendingSet);
+  const btnCheck = document.getElementById('pdeploy-btn-check');
+  const btnAll = document.getElementById('pdeploy-btn-apply-all');
+  const btnPend = document.getElementById('pdeploy-btn-apply-pending');
+  btnCheck.classList.toggle('hidden', pendArr.length === 0);
+  btnCheck.textContent = `📋 检查待同步 Diff (${pendArr.length} 台)`;
+  btnCheck.onclick = () => { closeModal('policy-deploy-modal'); checkPendingHosts(pendArr); };
+  btnAll.classList.add('hidden');
+  btnPend.classList.toggle('hidden', pendArr.length === 0);
+  btnPend.textContent = `🚀 一键下发待同步主机 (${pendArr.length} 台)`;
+  btnPend.onclick = () => { closeModal('policy-deploy-modal'); applyPendingHosts(pendArr, '基线待同步主机'); };
+  document.getElementById('policy-deploy-modal').classList.remove('hidden');
 }
 
 async function movePolicy(idx, delta) {
@@ -892,7 +1350,9 @@ function searchTopoNode() {
 
 function openChangeModal() {
   const sel = document.getElementById('change-target');
-  sel.innerHTML = `<option value="all">全部服务器</option>` + state.envs.map((e) => `<option value="env:${esc(e.code)}">环境：${esc(e.name)}</option>`).join('');
+  const pend = (state.syncSummary && state.syncSummary.pending_host_names) || state.hosts.filter((h) => h.needs_apply).map((h) => h.name);
+  const pendOpt = pend.length ? `<option value="${esc(pend.join(','))}">⏳ 仅待同步服务器 (${pend.length} 台)</option>` : '';
+  sel.innerHTML = pendOpt + `<option value="all">全部服务器</option>` + state.envs.map((e) => `<option value="env:${esc(e.code)}">环境：${esc(e.name)}</option>`).join('');
   document.getElementById('change-modal').classList.remove('hidden');
 }
 async function createManualSnapshot() {
@@ -1403,9 +1863,10 @@ function renderTopology() {
 }
 
 // --- Tasks & Drawer ---
-function confirmApply(target) {
+function confirmApply(target, displayLabel = '') {
   const mgmt = state.zones.find((z) => z.name === 'mgmt_net');
-  if (!confirm(`确定向【${target}】下发规则吗？\n当前 mgmt_net: ${mgmt ? mgmt.cidrs.join(', ') : '(空)'}\n失败将自动 180 秒回滚。`)) return;
+  const label = displayLabel || target;
+  if (!confirm(`确定向【${label}】下发规则吗？\n当前 mgmt_net: ${mgmt ? mgmt.cidrs.join(', ') : '(空)'}\n失败将自动 180 秒回滚。`)) return;
   runTask('apply', target);
 }
 

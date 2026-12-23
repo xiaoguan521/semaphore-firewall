@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>防火墙集中管理控制台</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261223g" />
+  <link rel="stylesheet" href="/static/style.css?v=20261223h" />
 </head>
 <body>
   <!-- 登录页 -->
@@ -40,10 +40,10 @@
       </div>
       <nav class="nav">
         <button class="nav-item active" data-page="dash">📊 安全看板</button>
-        <button class="nav-item" data-page="hosts">🖥️ 服务器管理</button>
+        <button class="nav-item" data-page="hosts">🖥️ 服务器管理 <span id="nav-badge-hosts" class="nav-badge hidden">0</span></button>
         <button class="nav-item" data-page="topo">🗺️ 连通拓扑图</button>
         <button class="nav-item" data-page="envs">🏢 环境与隔离域</button>
-        <button class="nav-item" data-page="policies">🔀 访问策略</button>
+        <button class="nav-item" data-page="policies">🔀 访问策略 <span id="nav-badge-policies" class="nav-badge hidden">0</span></button>
         <button class="nav-item" data-page="changes">📋 变更审批与快照</button>
         <button class="nav-item" data-page="zones">🌐 外部地址簿</button>
         <button class="nav-item" data-page="block">🚫 应急封 IP</button>
@@ -60,12 +60,25 @@
     </aside>
 
     <main class="main-content">
+      <!-- 全局待下发提醒条 -->
+      <div id="global-sync-banner" class="sync-banner hidden">
+        <div class="sync-banner-main">
+          <strong>⏳ 存在尚未同步到服务器的策略变更</strong>
+          <span id="global-sync-text" class="sync-banner-sub"></span>
+        </div>
+        <div class="header-actions">
+          <button class="btn btn-default btn-sm" onclick="jumpToPendingHosts()">🔍 查看待同步清单</button>
+          <button class="btn btn-default btn-sm" onclick="checkAllPendingHosts()">📋 预览待同步 Diff</button>
+          <button class="btn btn-danger btn-sm" id="btn-global-apply-pending" onclick="applyAllPendingHosts()">🚀 一键下发待同步</button>
+        </div>
+      </div>
+
       <!-- 页面 0：安全看板 -->
       <section id="page-dash" class="page">
         <div class="page-header">
           <div>
             <h2>安全态势看板</h2>
-            <p class="page-desc">实时掌握主机健康/漂移、策略冲突与僵尸规则、近 24 小时 Top 拦截日志与待审批变更</p>
+            <p class="page-desc">实时掌握策略下发覆盖与待同步主机、健康/漂移、冲突与僵尸规则、Top 拦截日志与待审批变更</p>
           </div>
           <div class="header-actions">
             <button class="btn btn-primary" onclick="loadAll()">🔄 刷新看板</button>
@@ -73,6 +86,18 @@
         </div>
 
         <div id="dash-kpis" class="kpi-grid"></div>
+
+        <!-- 待下发 / 未同步主机速览 -->
+        <div class="card" id="dash-pending-card">
+          <div class="card-head-row">
+            <h3 class="card-title" style="margin:0;">🚀 策略待下发 / 未同步服务器</h3>
+            <div class="header-actions">
+              <button class="btn btn-default btn-xs" onclick="jumpToPendingHosts()">前往服务器页</button>
+              <button class="btn btn-danger btn-xs" id="dash-btn-apply-pending" onclick="applyAllPendingHosts()">🚀 一键下发全部待同步</button>
+            </div>
+          </div>
+          <div id="dash-pending-list"></div>
+        </div>
 
         <!-- 按需启停 / 离场托管栏 -->
         <div class="card" id="offline-mode-card">
@@ -101,7 +126,7 @@
 
         <div class="dash-grid-2">
           <div class="card">
-            <h3 class="card-title">🏢 各环境健康与漂移状态</h3>
+            <h3 class="card-title">🏢 各环境健康与同步状态</h3>
             <div id="dash-env-health"></div>
           </div>
           <div class="card">
@@ -145,6 +170,7 @@
             <button class="btn btn-default btn-sm" id="btn-scoped-discover" onclick="runScopedTask('discover')">🔍 批量摸底</button>
             <button class="btn btn-default btn-sm" id="btn-scoped-probe" onclick="runScopedTask('probe_topo')">📡 批量探测</button>
             <button class="btn btn-default btn-sm" id="btn-scoped-check" onclick="runScopedTask('check')">📋 批量检查(diff)</button>
+            <button class="btn btn-primary btn-sm hidden" id="btn-apply-pending-hosts" onclick="applyScopedPendingHosts()">⚡ 仅下发待同步 (0)</button>
             <button class="btn btn-danger btn-sm" id="btn-scoped-apply" onclick="confirmApply(currentHostTarget())">🚀 安全下发</button>
           </div>
         </div>
@@ -158,6 +184,7 @@
                 <th>所属环境</th>
                 <th>IP : 端口</th>
                 <th>健康状态</th>
+                <th>策略同步状态</th>
                 <th>业务标签</th>
                 <th>系统 / nft 信息</th>
                 <th style="width: 390px;">操作</th>
@@ -270,12 +297,13 @@
         <div class="page-header">
           <div>
             <h2>访问策略（首条匹配 · 优先级编排）</h2>
-            <p class="page-desc">支持显式 DENY/ALLOW、上下调整优先级顺序、自动冲突/冗余/孤儿/僵尸规则检测与 nft 命中计数</p>
+            <p class="page-desc">清晰追踪每条策略下发覆盖的服务器状态，支持一键同步待下发主机、显式 DENY/ALLOW、冲突检测与命中计数</p>
           </div>
           <div class="header-actions">
             <button class="btn btn-default" onclick="analyzeAndShow()">🧪 冲突与冗余检测</button>
             <button class="btn btn-default" onclick="runTask('audit', 'all')">📈 采集命中计数</button>
             <button class="btn btn-default" onclick="runTask('check', 'all')">📋 预览 Diff</button>
+            <button class="btn btn-danger" id="btn-policies-apply-pending" onclick="applyAllPendingHosts()">🚀 下发待同步主机</button>
             <button class="btn btn-primary" onclick="openPolicyModal()">+ 新增策略</button>
           </div>
         </div>
@@ -313,6 +341,10 @@
           <button class="chip" onclick="openPolicyTemplate('deny_ip')">⛔ 显式拒绝异常源</button>
         </div>
 
+        <div class="toolbar">
+          <div class="env-filters" id="policy-sync-filters"></div>
+        </div>
+
         <div class="card">
           <table class="table">
             <thead>
@@ -323,8 +355,9 @@
                 <th>策略名称</th>
                 <th>访问方向与对象（源 → 目标）</th>
                 <th>协议 / 端口</th>
+                <th style="min-width:190px;">下发状态 / 覆盖主机</th>
                 <th>命中计数</th>
-                <th style="width: 140px;">操作</th>
+                <th style="width: 185px;">操作</th>
               </tr>
             </thead>
             <tbody id="policies-tbody"></tbody>
@@ -625,11 +658,16 @@
   <div id="preview-modal" class="modal hidden">
     <div class="modal-dialog modal-lg">
       <div class="modal-header"><h3 id="preview-title">生效入站规则预览</h3><button class="close-btn" onclick="closeModal('preview-modal')">×</button></div>
+      <div id="preview-sync-banner" class="alert hidden" style="margin-bottom:12px;"></div>
       <table class="table">
-        <thead><tr><th>优先级 / 规则</th><th>动作</th><th>协议 / 端口</th><th>允许/拒绝的源 IP</th></tr></thead>
+        <thead><tr><th>优先级 / 规则</th><th>同步状态</th><th>动作</th><th>协议 / 端口</th><th>允许/拒绝的源 IP</th></tr></thead>
         <tbody id="preview-tbody"></tbody>
       </table>
-      <div class="modal-footer"><button type="button" class="btn btn-default" onclick="closeModal('preview-modal')">关闭</button></div>
+      <div id="preview-removed-wrap" class="alert alert-warn hidden" style="margin-top:12px;"></div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-default" onclick="closeModal('preview-modal')">关闭</button>
+        <button type="button" class="btn btn-danger hidden" id="preview-apply-btn">🚀 立即下发此主机</button>
+      </div>
     </div>
   </div>
 
@@ -868,7 +906,39 @@
     </div>
   </div>
 
+  <!-- 弹窗：策略下发覆盖主机详情 -->
+  <div id="policy-deploy-modal" class="modal hidden">
+    <div class="modal-dialog modal-xl">
+      <div class="modal-header">
+        <h3 id="pdeploy-title">策略下发覆盖详情</h3>
+        <button class="close-btn" onclick="closeModal('policy-deploy-modal')">×</button>
+      </div>
+      <div id="pdeploy-summary" class="alert alert-info" style="margin-bottom:12px;"></div>
+      <table class="table">
+        <thead>
+          <tr>
+            <th>服务器</th>
+            <th>所属环境</th>
+            <th>IP</th>
+            <th>规则角色</th>
+            <th>下发同步状态</th>
+            <th>上次下发时间 / 任务</th>
+            <th style="width:140px;">单机操作</th>
+          </tr>
+        </thead>
+        <tbody id="pdeploy-tbody"></tbody>
+      </table>
+      <div id="pdeploy-empty" class="empty-state hidden">当前没有匹配或受此策略影响的服务器。</div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-default" onclick="closeModal('policy-deploy-modal')">关闭</button>
+        <button type="button" class="btn btn-default hidden" id="pdeploy-btn-check">📋 检查待同步 Diff</button>
+        <button type="button" class="btn btn-default hidden" id="pdeploy-btn-apply-all">🔄 重推全部目标主机</button>
+        <button type="button" class="btn btn-danger hidden" id="pdeploy-btn-apply-pending">🚀 一键下发待同步主机</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=20261223n"></script>
+  <script src="/static/app.js?v=20261223o"></script>
 </body>
 </html>

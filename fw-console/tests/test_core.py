@@ -274,6 +274,121 @@ class TestFirewallConsoleCore(unittest.TestCase):
             with self.assertRaises(ValueError):
                 runner.start_task("invalid_action", target="all")
 
+    def test_policy_and_host_sync_lifecycle(self):
+        # Clear seeded policies and add one bidirectional policy (prod-web-01 <-> prod-db-01)
+        for p in db.list_policies():
+            db.delete_policy(p["id"])
+        pid = db.upsert_policy({
+            "priority": 10, "action": "allow", "name": "web-db-bi",
+            "direction": "bidirectional", "src_type": "host", "src_value": "prod-web-01",
+            "dst_type": "host", "dst_value": "prod-db-01",
+            "proto": "tcp", "ports": [3306], "enabled": True,
+        })
+
+        # 1. Initially all 3 hosts are never_applied; bidirectional policy covers prod-web-01 & prod-db-01
+        sync0 = runner.compute_sync_status()
+        self.assertEqual(sync0["summary"]["pending_hosts_count"], 3)
+        self.assertEqual(sync0["summary"]["never_applied_hosts"], 3)
+        ps0 = sync0["policies"][str(pid)]
+        self.assertEqual(ps0["status"], "not_applied")
+        self.assertEqual(ps0["total_targets"], 2)
+        self.assertEqual(set(ps0["all_target_hosts"]), {"prod-web-01", "prod-db-01"})
+        self.assertEqual(set(ps0["pending_hosts"]), {"prod-web-01", "prod-db-01"})
+
+        # 2. Simulate partial apply: prod-db-01 and test-app-01 succeed, prod-web-01 fails/skipped
+        plan1 = runner.compile_firewall_plan()
+        sha_a = "a" * 64
+        sha_b = "b" * 64
+        out_partial = (
+            f'ok: [prod-db-01] => {{"msg": "__FW_APPLIED__:prod-db-01:{sha_a}"}}\n'
+            f'ok: [test-app-01] => {{"msg": "__FW_APPLIED__:test-app-01:{sha_b}"}}\n'
+        )
+        applied = runner._extract_applied_sha(out_partial, plan=plan1, task_id=42)
+        self.assertEqual(applied, ["prod-db-01", "test-app-01"])
+
+        sync1 = runner.compute_sync_status()
+        self.assertEqual(sync1["hosts"]["prod-db-01"]["sync_status"], "synced")
+        self.assertEqual(sync1["hosts"]["prod-db-01"]["applied_task_id"], 42)
+        self.assertEqual(sync1["hosts"]["test-app-01"]["sync_status"], "synced")
+        self.assertEqual(sync1["hosts"]["prod-web-01"]["sync_status"], "never_applied")
+        ps1 = sync1["policies"][str(pid)]
+        self.assertEqual(ps1["status"], "partial")
+        self.assertEqual(ps1["synced_count"], 1)
+        self.assertEqual(ps1["not_applied_count"], 1)
+        self.assertEqual(ps1["pending_hosts"], ["prod-web-01"])
+
+        # 3. Complete apply on prod-web-01 -> all 3 hosts synced!
+        runner._extract_applied_sha(
+            f'ok: [prod-web-01] => {{"msg": "__FW_APPLIED__:prod-web-01:{"c" * 64}"}}\n',
+            plan=plan1,
+            task_id=43,
+        )
+        sync2 = runner.compute_sync_status()
+        self.assertEqual(sync2["summary"]["pending_hosts_count"], 0)
+        self.assertEqual(sync2["policies"][str(pid)]["status"], "synced")
+        self.assertEqual(sync2["policies"][str(pid)]["synced_count"], 2)
+
+        # 4. Edit policy ports -> prod-web-01 & prod-db-01 turn outdated; unrelated test-app-01 stays synced!
+        db.upsert_policy({
+            "priority": 10, "action": "allow", "name": "web-db-bi",
+            "direction": "bidirectional", "src_type": "host", "src_value": "prod-web-01",
+            "dst_type": "host", "dst_value": "prod-db-01",
+            "proto": "tcp", "ports": [3306, 5432], "enabled": True,
+        }, policy_id=pid)
+        sync3 = runner.compute_sync_status()
+        self.assertEqual(sync3["hosts"]["test-app-01"]["sync_status"], "synced")
+        self.assertEqual(sync3["hosts"]["prod-db-01"]["sync_status"], "outdated")
+        self.assertEqual(len(sync3["hosts"]["prod-db-01"]["diff"]["modified"]), 1)
+        self.assertEqual(sync3["policies"][str(pid)]["status"], "outdated")
+        self.assertEqual(set(sync3["policies"][str(pid)]["pending_hosts"]), {"prod-web-01", "prod-db-01"})
+
+        # 5. Disable policy -> hosts still have it live so policy reports pending_disable
+        db.upsert_policy({
+            "priority": 10, "action": "allow", "name": "web-db-bi",
+            "direction": "bidirectional", "src_type": "host", "src_value": "prod-web-01",
+            "dst_type": "host", "dst_value": "prod-db-01",
+            "proto": "tcp", "ports": [3306, 5432], "enabled": False,
+        }, policy_id=pid)
+        sync4 = runner.compute_sync_status()
+        self.assertEqual(sync4["policies"][str(pid)]["status"], "pending_disable")
+        self.assertEqual(sync4["policies"][str(pid)]["stale_count"], 2)
+        self.assertEqual(len(sync4["hosts"]["prod-db-01"]["diff"]["removed"]), 1)
+
+        # 6. Remove firewall on prod-db-01 clears its applied state; drift on test-app-01 flags drift
+        runner._extract_removed_hosts('ok: [prod-db-01] => {"msg": "__FW_REMOVED__:prod-db-01"}\n')
+        db.update_host_health("test-app-01", "drift", "手工篡改")
+        sync5 = runner.compute_sync_status()
+        self.assertEqual(sync5["hosts"]["prod-db-01"]["sync_status"], "never_applied")
+        self.assertIsNone(sync5["hosts"]["prod-db-01"]["applied_at"])
+        self.assertEqual(sync5["hosts"]["test-app-01"]["sync_status"], "drift")
+
+    def test_sync_apis_rbac_and_offline_warning(self):
+        admin_user = {"username": "admin", "role": "admin", "allowed_envs": ["*"]}
+        test_op = {"username": "op_test", "role": "operator", "allowed_envs": ["test"]}
+
+        # Legacy host with applied_cfg_sha but no applied_plan_sha -> unknown_baseline
+        db.update_host_applied_sha("test-app-01", "d" * 64)
+        sync_test = app_mod.api_sync_status(user=test_op)
+        self.assertEqual(list(sync_test["hosts"].keys()), ["test-app-01"])
+        self.assertEqual(sync_test["hosts"]["test-app-01"]["sync_status"], "unknown_baseline")
+
+        # Enriched /api/hosts, /api/policies, /api/dashboard, /api/offline/status
+        hosts_resp = app_mod.api_list_hosts(user=admin_user)
+        self.assertEqual(len(hosts_resp["items"]), 3)
+        self.assertTrue(all("sync_status" in h and "needs_apply" in h for h in hosts_resp["items"]))
+
+        pols_resp = app_mod.api_list_policies(user=admin_user)
+        self.assertIn("baseline_ssh", pols_resp)
+        self.assertTrue(all("deploy_status" in p for p in pols_resp["items"]))
+
+        dash = app_mod.api_dashboard(user=admin_user)
+        self.assertEqual(dash["kpi"]["pending_hosts"], 3)
+        self.assertEqual(len(dash["pending_list"]), 3)
+
+        offline = app_mod.api_offline_status(user=admin_user)
+        self.assertEqual(offline["pending_hosts"], 3)
+        self.assertTrue(any("尚未下发" in w for w in offline["warnings"]))
+
 
 if __name__ == "__main__":
     unittest.main()

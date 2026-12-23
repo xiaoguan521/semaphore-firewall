@@ -75,6 +75,7 @@ from engine import (  # noqa: F401
     _to_cidr,
     analyze_policies,
     compile_firewall_plan,
+    compute_sync_status,
     trace_packet,
 )
 
@@ -109,7 +110,7 @@ def _resolve_target_host_names(target: str, hosts: List[Dict[str, Any]]) -> Set[
     return {h["name"] for h in hosts if h["name"] in wanted}
 
 
-def _build_runtime_dir(target: str = "all") -> Path:
+def _build_runtime_dir(target: str = "all", plan: Optional[Dict[str, Any]] = None) -> Path:
     workdir = Path(tempfile.mkdtemp(prefix="fw-run-"))
     os.chmod(workdir, 0o700)
 
@@ -145,7 +146,8 @@ def _build_runtime_dir(target: str = "all") -> Path:
         encoding="utf-8",
     )
 
-    plan = compile_firewall_plan()
+    if plan is None:
+        plan = compile_firewall_plan()
     global_ssh_port = plan["global_ssh_port"]
 
     gv_dir = workdir / "playbooks" / "group_vars"
@@ -404,18 +406,37 @@ def stop_task(task_id: int) -> bool:
     return False
 
 
-def _extract_applied_sha(output: str):
+def _extract_applied_sha(output: str, plan: Optional[Dict[str, Any]] = None, task_id: Optional[int] = None) -> List[str]:
+    applied_hosts: List[str] = []
+    meta_map = (plan or {}).get("host_desired_meta") or {}
     for m in re.finditer(r'__FW_APPLIED__:([^:\s"\\]+):([0-9a-fA-F]{64})', output):
         hname, sha = m.group(1), m.group(2)
-        db.update_host_applied_sha(hname, sha)
+        meta = meta_map.get(hname)
+        if meta:
+            db.update_host_applied_state(
+                hname,
+                sha,
+                plan_sha=meta.get("desired_plan_sha", ""),
+                applied_policies=meta.get("applied_snapshot") or {},
+                task_id=task_id,
+            )
+        else:
+            db.update_host_applied_sha(hname, sha)
         db.update_host_health(hname, "online", "")
+        if hname not in applied_hosts:
+            applied_hosts.append(hname)
+    return applied_hosts
 
 
-def _extract_removed_hosts(output: str):
+def _extract_removed_hosts(output: str) -> List[str]:
+    removed_hosts: List[str] = []
     for m in re.finditer(r'__FW_REMOVED__:([^\s"\\]+)', output):
         hname = m.group(1)
-        db.update_host_applied_sha(hname, "")
+        db.update_host_applied_state(hname, "", clear=True)
         db.update_host_health(hname, "unknown", "已一键撤回 fw_managed 规则表")
+        if hname not in removed_hosts:
+            removed_hosts.append(hname)
+    return removed_hosts
 
 
 def start_task(action: str, target: str = "all", params: Optional[Dict[str, Any]] = None, triggered_by: str = "manual") -> int:
@@ -500,7 +521,8 @@ def _execute_task(task_id: int, action: str, target: str, params: Dict[str, Any]
                     db.finish_task(task_id, "failed", "手动停止")
                     return
 
-            workdir = _build_runtime_dir(target=target)
+            plan = compile_firewall_plan()
+            workdir = _build_runtime_dir(target=target, plan=plan)
             cmd = ["ansible-playbook", ACTION_PLAYBOOK[action]]
             if action in ("probe_topo", "discover", "check", "audit", "block_ip"):
                 cmd.extend(["-f", "10"])
@@ -583,6 +605,10 @@ def _execute_task(task_id: int, action: str, target: str, params: Dict[str, Any]
             text_out = "".join(full_output)
             found_links = 0
             if was_stopped:
+                if action in ("apply", "reconcile"):
+                    _extract_applied_sha(text_out, plan=plan, task_id=task_id)
+                elif action == "remove":
+                    _extract_removed_hosts(text_out)
                 db.append_task_output(task_id, "\n>>> 任务已被手动停止\n")
                 db.finish_task(task_id, "failed", "手动停止")
                 return
@@ -591,7 +617,12 @@ def _execute_task(task_id: int, action: str, target: str, params: Dict[str, Any]
             elif action == "audit":
                 _extract_audit_data(text_out)
             elif action in ("apply", "reconcile"):
-                _extract_applied_sha(text_out)
+                applied_hosts = _extract_applied_sha(text_out, plan=plan, task_id=task_id)
+                if applied_hosts:
+                    db.append_task_output(
+                        task_id,
+                        f"\n>>> 已同步记录下发状态的主机 ({len(applied_hosts)} 台): {', '.join(applied_hosts)}\n",
+                    )
             elif action == "remove":
                 _extract_removed_hosts(text_out)
             elif action == "probe_topo":

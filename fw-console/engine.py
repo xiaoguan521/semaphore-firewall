@@ -1,4 +1,6 @@
+import hashlib
 import ipaddress
+import json
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -194,6 +196,9 @@ def compile_firewall_plan() -> Dict[str, Any]:
                 "proto": proto,
                 "ports": ports,
                 "sources": srcs,
+                "_policy_id": p["id"],
+                "_policy_name": p["name"],
+                "_role": "dst",
                 "_desc": f"[#{p.get('priority', 100)}] {p['name']} ({'显式拒绝' if p_action == 'deny' else ('单向放行' if p['direction'] == 'oneway' else '双向')})",
             })
 
@@ -213,12 +218,16 @@ def compile_firewall_plan() -> Dict[str, Any]:
                     "proto": proto,
                     "ports": ports,
                     "sources": rev_srcs,
+                    "_policy_id": p["id"],
+                    "_policy_name": p["name"],
+                    "_role": "src_rev",
                     "_desc": f"[#{p.get('priority', 100)}] {p['name']} (双向反向)",
                 })
 
     default_policy = (settings.get("fw_default_policy", "accept") or "accept").lower()
     if default_policy not in ("accept", "drop"):
         default_policy = "accept"
+    log_drops = settings.get("fw_log_drops", "true").lower() == "true"
 
     # Intra-env allow-all only needed in strict 'drop' mode (accept mode already allows by default)
     if default_policy == "drop":
@@ -275,11 +284,14 @@ def compile_firewall_plan() -> Dict[str, Any]:
                     target_mat[de][se].append(tag_str)
 
     global_ssh_port = int(settings.get("fw_ssh_port", "22"))
+    mgmt_cidrs_sorted = sorted(set(fw_zones.get("mgmt_net", [])))
     host_preview: Dict[str, List[Dict[str, Any]]] = {}
+    host_desired_meta: Dict[str, Dict[str, Any]] = {}
     for h in hosts:
         hname = h["name"]
         rows = [{
             "name": "ssh-from-mgmt",
+            "policy_id": None,
             "action": "allow",
             "priority": 0,
             "proto": "tcp",
@@ -288,15 +300,52 @@ def compile_firewall_plan() -> Dict[str, Any]:
             "resolved_cidrs": fw_zones.get("mgmt_net", []),
             "desc": "[#0] 基线：仅管理网段允许 SSH",
         }]
+        norm_rules: List[Dict[str, Any]] = []
+        pol_rule_buckets: Dict[str, List[Dict[str, Any]]] = {}
+        pol_meta_buckets: Dict[str, Dict[str, Any]] = {}
+        has_intra_env = False
         for r in per_host_rules[hname]:
             resolved: List[str] = []
+            norm_cidrs_set: Set[str] = set()
             for s in r["sources"]:
                 if s == "any":
                     resolved.append("0.0.0.0/0 (any)")
+                    norm_cidrs_set.add("any")
                 else:
-                    resolved.extend(fw_zones.get(s, []))
+                    zc = fw_zones.get(s, [])
+                    resolved.extend(zc)
+                    norm_cidrs_set.update(zc)
+            norm_entry = {
+                "name": r["name"],
+                "action": r.get("action", "allow"),
+                "priority": int(r.get("priority", 100)),
+                "proto": r["proto"],
+                "ports": [str(x) for x in (r.get("ports") or [])],
+                "cidrs": ["any"] if "any" in norm_cidrs_set else sorted(norm_cidrs_set),
+            }
+            norm_rules.append(norm_entry)
+            if r["name"].startswith("intra-env-"):
+                has_intra_env = True
+            pid = r.get("_policy_id")
+            if pid is not None:
+                pid_s = str(pid)
+                pol_rule_buckets.setdefault(pid_s, []).append(norm_entry)
+                role = r.get("_role", "dst")
+                if pid_s not in pol_meta_buckets:
+                    pol_meta_buckets[pid_s] = {
+                        "id": int(pid),
+                        "name": r.get("_policy_name", r["name"]),
+                        "action": r.get("action", "allow"),
+                        "priority": int(r.get("priority", 100)),
+                        "proto": r["proto"],
+                        "ports": r.get("ports") or [],
+                        "role": role,
+                    }
+                elif pol_meta_buckets[pid_s]["role"] != role:
+                    pol_meta_buckets[pid_s]["role"] = "both"
             rows.append({
                 "name": r["name"],
+                "policy_id": pid,
                 "action": r.get("action", "allow"),
                 "priority": r.get("priority", 100),
                 "proto": r["proto"],
@@ -306,6 +355,49 @@ def compile_firewall_plan() -> Dict[str, Any]:
                 "desc": r.get("_desc", ""),
             })
         host_preview[hname] = rows
+
+        plan_payload = {
+            "default_policy": default_policy,
+            "log_drops": log_drops,
+            "ssh_port": int(h["ssh_port"]),
+            "mgmt_cidrs": mgmt_cidrs_sorted,
+            "rules": norm_rules,
+        }
+        desired_plan_sha = hashlib.sha256(
+            json.dumps(plan_payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+
+        desired_policies: Dict[str, Dict[str, Any]] = {}
+        snap_policies: Dict[str, Dict[str, Any]] = {}
+        for pid_s, rlist in pol_rule_buckets.items():
+            p_hash = hashlib.sha256(
+                json.dumps(rlist, ensure_ascii=False, sort_keys=True).encode("utf-8")
+            ).hexdigest()
+            pm = dict(pol_meta_buckets[pid_s])
+            pm["hash"] = p_hash
+            desired_policies[pid_s] = pm
+            snap_policies[pid_s] = {
+                "name": pm["name"],
+                "hash": p_hash,
+                "action": pm["action"],
+                "priority": pm["priority"],
+                "proto": pm["proto"],
+                "ports": pm["ports"],
+            }
+
+        host_desired_meta[hname] = {
+            "desired_plan_sha": desired_plan_sha,
+            "desired_policies": desired_policies,
+            "rule_count": len(rows),
+            "applied_snapshot": {
+                "default_policy": default_policy,
+                "log_drops": log_drops,
+                "ssh_port": int(h["ssh_port"]),
+                "mgmt_cidrs": mgmt_cidrs_sorted,
+                "intra_env": has_intra_env,
+                "policies": snap_policies,
+            },
+        }
 
     # Server-to-server topology (ALLOW edges; explicit DENY overrides display when exact match exists)
     topo_nodes = [
@@ -417,8 +509,334 @@ def compile_firewall_plan() -> Dict[str, Any]:
         "default_policy": default_policy,
         "envs": envs,
         "host_preview": host_preview,
+        "host_desired_meta": host_desired_meta,
         "global_ssh_port": global_ssh_port,
         "topology": {"envs": envs, "nodes": topo_nodes, "edges": list(edge_map.values())},
+    }
+
+
+def compute_sync_status(
+    plan: Optional[Dict[str, Any]] = None,
+    allowed_envs: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Compare each host's last applied firewall plan against the current desired plan,
+    returning per-host sync diffs and per-policy deployment coverage across servers.
+    """
+    if plan is None:
+        plan = compile_firewall_plan()
+
+    all_hosts = db.list_hosts(include_secret=False)
+    policies = db.list_policies()
+    if allowed_envs is not None and "*" not in allowed_envs:
+        allowed_set = set(allowed_envs)
+        hosts = [h for h in all_hosts if h["env_code"] in allowed_set]
+    else:
+        hosts = all_hosts
+
+    desired_meta_map = plan.get("host_desired_meta") or {}
+    host_sync: Dict[str, Dict[str, Any]] = {}
+    pending_host_names: List[str] = []
+
+    counts = {
+        "total_hosts": len(hosts),
+        "synced_hosts": 0,
+        "pending_hosts_count": 0,
+        "never_applied_hosts": 0,
+        "outdated_hosts": 0,
+        "drift_hosts": 0,
+        "unknown_baseline_hosts": 0,
+    }
+
+    baseline_synced = 0
+    baseline_pending: List[str] = []
+
+    for h in hosts:
+        hname = h["name"]
+        meta = desired_meta_map.get(hname) or {}
+        desired_sha = meta.get("desired_plan_sha", "")
+        desired_pols = meta.get("desired_policies") or {}
+        desired_snap = meta.get("applied_snapshot") or {}
+        rule_count = int(meta.get("rule_count") or 0)
+
+        applied_plan_sha = (h.get("applied_plan_sha") or "").strip()
+        applied_cfg_sha = (h.get("applied_cfg_sha") or "").strip()
+        applied_snap = h.get("applied_policies") if isinstance(h.get("applied_policies"), dict) else {}
+        applied_pols = applied_snap.get("policies") if isinstance(applied_snap.get("policies"), dict) else {}
+        health = h.get("health_status") or "unknown"
+
+        if health == "drift":
+            sync_status = "drift"
+            counts["drift_hosts"] += 1
+        elif applied_plan_sha and applied_plan_sha == desired_sha:
+            sync_status = "synced"
+            counts["synced_hosts"] += 1
+        elif applied_plan_sha:
+            sync_status = "outdated"
+            counts["outdated_hosts"] += 1
+        elif applied_cfg_sha:
+            sync_status = "unknown_baseline"
+            counts["unknown_baseline_hosts"] += 1
+        else:
+            sync_status = "never_applied"
+            counts["never_applied_hosts"] += 1
+
+        needs_apply = sync_status != "synced"
+        if needs_apply:
+            counts["pending_hosts_count"] += 1
+            pending_host_names.append(hname)
+
+        added: List[Dict[str, Any]] = []
+        modified: List[Dict[str, Any]] = []
+        removed: List[Dict[str, Any]] = []
+        base_changed: List[str] = []
+        rule_statuses: Dict[str, str] = {}
+
+        if sync_status == "never_applied":
+            for pid_s, dp in desired_pols.items():
+                added.append({"id": dp["id"], "name": dp["name"], "action": dp["action"]})
+                rule_statuses[pid_s] = "not_applied"
+            diff_summary = f"从未下发（待下发 {len(desired_pols)} 条策略 + SSH 基线）" if desired_pols else "从未下发（仅 SSH 基线）"
+            baseline_pending.append(hname)
+        elif sync_status == "unknown_baseline":
+            for pid_s in desired_pols:
+                rule_statuses[pid_s] = "unknown_baseline"
+            diff_summary = "升级前已下发，建议安全下发一次以建立精确同步基线"
+            baseline_pending.append(hname)
+        else:
+            for pid_s, dp in desired_pols.items():
+                ap = applied_pols.get(pid_s)
+                if not ap:
+                    added.append({"id": dp["id"], "name": dp["name"], "action": dp["action"]})
+                    rule_statuses[pid_s] = "added"
+                elif ap.get("hash") != dp["hash"]:
+                    modified.append({"id": dp["id"], "name": dp["name"], "action": dp["action"]})
+                    rule_statuses[pid_s] = "modified"
+                else:
+                    rule_statuses[pid_s] = "drift" if sync_status == "drift" else "synced"
+
+            for pid_s, ap in applied_pols.items():
+                if pid_s not in desired_pols:
+                    removed.append({
+                        "id": int(pid_s) if str(pid_s).isdigit() else None,
+                        "name": ap.get("name") or f"策略 #{pid_s}",
+                        "action": ap.get("action", "allow"),
+                    })
+
+            if applied_snap.get("default_policy") != desired_snap.get("default_policy"):
+                base_changed.append(f"兜底策略变更 ({applied_snap.get('default_policy') or '?'} → {desired_snap.get('default_policy')})")
+            if sorted(applied_snap.get("mgmt_cidrs") or []) != sorted(desired_snap.get("mgmt_cidrs") or []):
+                base_changed.append("管理网段 mgmt_net 已变更")
+            if applied_snap.get("ssh_port") != desired_snap.get("ssh_port"):
+                base_changed.append(f"SSH 端口变更 ({applied_snap.get('ssh_port')} → {desired_snap.get('ssh_port')})")
+            if bool(applied_snap.get("log_drops", True)) != bool(desired_snap.get("log_drops", True)):
+                base_changed.append("DROP 日志开关已变更")
+            if bool(applied_snap.get("intra_env", False)) != bool(desired_snap.get("intra_env", False)):
+                base_changed.append("同环境默认互通已变更")
+
+            ssh_base_ok = (
+                sync_status != "drift"
+                and sorted(applied_snap.get("mgmt_cidrs") or []) == sorted(desired_snap.get("mgmt_cidrs") or [])
+                and applied_snap.get("ssh_port") == desired_snap.get("ssh_port")
+            )
+            if ssh_base_ok:
+                baseline_synced += 1
+            else:
+                baseline_pending.append(hname)
+
+            if sync_status == "synced":
+                diff_summary = "已同步"
+            elif sync_status == "drift":
+                diff_summary = h.get("drift_detail") or "主机规则已漂移，请纠偏重载"
+            else:
+                parts: List[str] = []
+                if added:
+                    parts.append(f"+{len(added)} 新增")
+                if modified:
+                    parts.append(f"~{len(modified)} 变更")
+                if removed:
+                    parts.append(f"-{len(removed)} 待撤")
+                if base_changed:
+                    parts.extend(base_changed[:2])
+                diff_summary = " · ".join(parts) if parts else "规则顺序或配置已变更"
+
+        host_sync[hname] = {
+            "name": hname,
+            "ip": h["ip"],
+            "env_code": h["env_code"],
+            "health_status": health,
+            "sync_status": sync_status,
+            "needs_apply": needs_apply,
+            "desired_rule_count": rule_count,
+            "applied_at": h.get("applied_at"),
+            "applied_task_id": h.get("applied_task_id"),
+            "diff_summary": diff_summary,
+            "diff": {
+                "added": added,
+                "modified": modified,
+                "removed": removed,
+                "base_changed": base_changed,
+            },
+            "rule_statuses": rule_statuses,
+        }
+
+    # Per-policy deployment coverage
+    policy_sync: Dict[str, Dict[str, Any]] = {}
+    total_enabled_policies = 0
+    synced_policies = 0
+    pending_policies = 0
+
+    for p in policies:
+        pid_s = str(p["id"])
+        enabled = bool(p.get("enabled", True))
+        entries: List[Dict[str, Any]] = []
+        synced_c = outdated_c = not_applied_c = drift_c = unknown_c = stale_c = 0
+
+        if enabled:
+            total_enabled_policies += 1
+            for h in hosts:
+                hname = h["name"]
+                hs = host_sync[hname]
+                desired_pols = (desired_meta_map.get(hname) or {}).get("desired_policies") or {}
+                applied_snap = h.get("applied_policies") if isinstance(h.get("applied_policies"), dict) else {}
+                applied_pols = applied_snap.get("policies") if isinstance(applied_snap.get("policies"), dict) else {}
+
+                if pid_s in desired_pols:
+                    dp = desired_pols[pid_s]
+                    if hs["sync_status"] == "drift":
+                        st = "drift"
+                        drift_c += 1
+                    elif hs["sync_status"] == "never_applied":
+                        st = "not_applied"
+                        not_applied_c += 1
+                    elif hs["sync_status"] == "unknown_baseline":
+                        st = "unknown_baseline"
+                        unknown_c += 1
+                    else:
+                        rs = hs["rule_statuses"].get(pid_s)
+                        if rs == "synced":
+                            st = "synced"
+                            synced_c += 1
+                        elif rs == "modified":
+                            st = "outdated"
+                            outdated_c += 1
+                        else:
+                            st = "not_applied"
+                            not_applied_c += 1
+                    entries.append({
+                        "name": hname,
+                        "ip": h["ip"],
+                        "env_code": h["env_code"],
+                        "role": dp.get("role", "dst"),
+                        "status": st,
+                        "health_status": h.get("health_status") or "unknown",
+                        "applied_at": h.get("applied_at"),
+                        "applied_task_id": h.get("applied_task_id"),
+                    })
+                elif pid_s in applied_pols:
+                    # Target scope narrowed: this host still has the policy live until re-applied
+                    stale_c += 1
+                    entries.append({
+                        "name": hname,
+                        "ip": h["ip"],
+                        "env_code": h["env_code"],
+                        "role": "stale_remove",
+                        "status": "pending_remove",
+                        "health_status": h.get("health_status") or "unknown",
+                        "applied_at": h.get("applied_at"),
+                        "applied_task_id": h.get("applied_task_id"),
+                    })
+
+            active_targets = len(entries) - stale_c
+            pending_hosts = [e["name"] for e in entries if e["status"] != "synced"]
+            all_target_hosts = [e["name"] for e in entries if e["role"] != "stale_remove"]
+            if active_targets == 0 and stale_c == 0:
+                p_status = "orphan"
+            elif synced_c == active_targets and stale_c == 0:
+                p_status = "synced"
+                synced_policies += 1
+            elif synced_c > 0:
+                p_status = "partial"
+                pending_policies += 1
+            elif drift_c == active_targets and stale_c == 0:
+                p_status = "drift"
+                pending_policies += 1
+            elif outdated_c > 0 or stale_c > 0:
+                p_status = "outdated"
+                pending_policies += 1
+            else:
+                p_status = "not_applied"
+                pending_policies += 1
+
+            policy_sync[pid_s] = {
+                "policy_id": p["id"],
+                "enabled": True,
+                "status": p_status,
+                "total_targets": active_targets,
+                "synced_count": synced_c,
+                "outdated_count": outdated_c,
+                "not_applied_count": not_applied_c,
+                "drift_count": drift_c,
+                "unknown_baseline_count": unknown_c,
+                "stale_count": stale_c,
+                "pending_count": len(pending_hosts),
+                "pending_hosts": pending_hosts,
+                "all_target_hosts": all_target_hosts,
+                "hosts": entries,
+            }
+        else:
+            # Disabled policy: check if any host still has it applied live
+            for h in hosts:
+                hname = h["name"]
+                applied_snap = h.get("applied_policies") if isinstance(h.get("applied_policies"), dict) else {}
+                applied_pols = applied_snap.get("policies") if isinstance(applied_snap.get("policies"), dict) else {}
+                if pid_s in applied_pols:
+                    stale_c += 1
+                    entries.append({
+                        "name": hname,
+                        "ip": h["ip"],
+                        "env_code": h["env_code"],
+                        "role": "stale_active",
+                        "status": "pending_disable",
+                        "health_status": h.get("health_status") or "unknown",
+                        "applied_at": h.get("applied_at"),
+                        "applied_task_id": h.get("applied_task_id"),
+                    })
+            pending_hosts = [e["name"] for e in entries]
+            if stale_c > 0:
+                pending_policies += 1
+            policy_sync[pid_s] = {
+                "policy_id": p["id"],
+                "enabled": False,
+                "status": "pending_disable" if stale_c > 0 else "disabled",
+                "total_targets": 0,
+                "synced_count": 0,
+                "outdated_count": 0,
+                "not_applied_count": 0,
+                "drift_count": 0,
+                "unknown_baseline_count": 0,
+                "stale_count": stale_c,
+                "pending_count": len(pending_hosts),
+                "pending_hosts": pending_hosts,
+                "all_target_hosts": [],
+                "hosts": entries,
+            }
+
+    return {
+        "hosts": host_sync,
+        "policies": policy_sync,
+        "baseline_ssh": {
+            "total_targets": len(hosts),
+            "synced_count": baseline_synced,
+            "pending_count": len(baseline_pending),
+            "pending_hosts": baseline_pending,
+        },
+        "summary": {
+            **counts,
+            "pending_host_names": pending_host_names,
+            "total_enabled_policies": total_enabled_policies,
+            "synced_policies": synced_policies,
+            "pending_policies": pending_policies,
+        },
     }
 
 
