@@ -20,6 +20,8 @@ docker tag ghcr.io/xiaoguan521/fw-console:latest harbor.sjgjj.cn:10443/firewall/
 docker push harbor.sjgjj.cn:10443/firewall/fw-console:latest
 ```
 
+> **双架构提示**：普通 `docker pull/tag/push` 只同步执行机当前架构（如仅 `amd64`）。若内网同时存在 x86 和 ARM（如麒麟 V10）服务器，请改用 `skopeo copy --all` 或 `docker buildx imagetools create` 同步多架构 manifest。
+
 ---
 
 ## 二、内网管理机一键部署
@@ -73,7 +75,7 @@ EOF
 
 # 4. 启动并验证
 docker compose up -d
-sleep 2
+sleep 3
 curl -sS http://127.0.0.1:3001/api/ping && echo ""
 ```
 
@@ -113,7 +115,7 @@ curl -sS http://127.0.0.1:3001/api/ping && echo ""
 1. 确认 `curl -sS http://127.0.0.1:3001/api/ping` 返回 `{"ok":true}`。
 2. 确认浏览器可通过 SSH 隧道或 HTTPS 反向代理打开登录页并成功登录。
 3. 将以下信息安全移交给交付人员：
-   - 控制台访问地址；
+   - 控制台访问方式（已配反代则提供 HTTPS 域名；未配反代则提供 SSH 隧道命令 `ssh -L 3001:127.0.0.1:3001 root@<内网管理机IP>`，访问 `http://127.0.0.1:3001`）；
    - 管理员账号与初始密码（位于 `/opt/fw-console/.env` 的 `SEMAPHORE_ADMIN_PASSWORD`）；
    - [README-使用手册.md](./README-使用手册.md)（交付人员按此完成地址簿、主机录入、探测、策略编写与分批下发）。
 
@@ -163,5 +165,6 @@ tar -czf fw-console-backup-$(date +%F).tar.gz data/fw-console .env
 ## 七、已知边界
 
 - **只管宿主机入站（`input`）**：不碰 `forward` / `nat`，不破坏 Docker / K8s 网络；Docker `-p` 映射端口走 `FORWARD`，建议改为绑 `127.0.0.1` 或另行维护 `DOCKER-USER`。
+- **`mgmt_net` 仅放行 SSH**：`mgmt_net` 自动放行被管主机的真实 SSH 端口，但控制台自身 `3001` 及其他管理/业务端口仍需交付人员在「访问策略」中单独放行。
 - **SSH 指纹校验**：首次内网摸底后，建议固化 `known_hosts` 并在 **「变更审批与快照」** 中开启 **`SSH 指纹校验`**。
 - **应急封 IP**：临时黑名单到期自动解封；强制纠偏（`reconcile`）会清空临时封禁集合，长期封禁请用访问策略的显式 `DENY`。
