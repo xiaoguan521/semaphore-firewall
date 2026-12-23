@@ -397,6 +397,11 @@ def api_create_host(req: HostReq, user: Dict[str, Any] = Depends(require_roles("
 
 @app.put("/api/hosts/{host_id}")
 def api_update_host(host_id: int, req: HostReq, user: Dict[str, Any] = Depends(require_roles("admin", "operator"))):
+    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", req.name.strip()):
+        raise HTTPException(
+            status_code=400,
+            detail="主机名请使用英文字母、数字、短横线、下划线或点（如 code-scan、mgmt-local），中文请填到「备注」字段",
+        )
     before = db.get_host(host_id)
     if not before:
         raise HTTPException(status_code=404, detail="主机不存在")

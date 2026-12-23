@@ -686,6 +686,9 @@ def batch_import_hosts_csv(csv_text: str, overwrite: bool = True) -> Dict[str, A
     created = updated = skipped = 0
     errors: List[str] = []
 
+    import ipaddress, re as _re
+    host_name_re = _re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
     for idx, cols in enumerate(rows[start_idx:], start=start_idx + 1):
         if not cols or all(not c.strip() for c in cols):
             continue
@@ -695,16 +698,26 @@ def batch_import_hosts_csv(csv_text: str, overwrite: bool = True) -> Dict[str, A
         if not name or not ip:
             errors.append(f"第 {idx} 行：主机名和 IP 不能为空")
             continue
+        if not host_name_re.match(name):
+            errors.append(f"第 {idx} 行（{name}）：主机名仅支持英文/数字/短横线/下划线/点，中文请填到备注")
+            continue
+        try:
+            ipaddress.ip_address(ip)
+        except ValueError:
+            errors.append(f"第 {idx} 行（{name}）：IP '{ip}' 格式不合法")
+            continue
         try:
             ssh_port = int(port_s) if port_s else 22
+            if not (1 <= ssh_port <= 65535):
+                raise ValueError("out of range")
         except ValueError:
-            errors.append(f"第 {idx} 行（{name}）：端口 '{port_s}' 不是合法数字")
+            errors.append(f"第 {idx} 行（{name}）：端口 '{port_s}' 不是合法端口 (1-65535)")
             continue
         user = user or "root"
         auth_type = auth_type if auth_type in ("password", "ssh_key") else "password"
         env_code = env_code or "prod"
         if env_code not in valid_envs:
-            upsert_environment(env_code, env_code, "#64748b", [], False, "批量导入自动创建")
+            upsert_environment(env_code, env_code, "#64748b", [], True, "批量导入自动创建")
             valid_envs.add(env_code)
         tags = [t.strip() for t in tags_s.replace("；", ";").replace("，", ";").replace(",", ";").split(";") if t.strip()]
         payload = {
