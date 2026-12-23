@@ -166,7 +166,7 @@ tar -czf fw-console-backup-$(date +%F).tar.gz data/fw-console .env
 ## 七、已知边界与运行机制
 
 - **默认隔离模式（`policy accept`）**：默认全部互通，通过预置且可开关/编辑的跨环境 `DENY` 规则实现 `prod`/`qa`/`test` 隔离，`infra`（Harbor/Jenkins/GitLab）天然与各环境互通；如需白名单模式可在「访问策略」顶部切换为 `policy drop`。
-- **只管宿主机入站（`input`）**：不碰 `forward` / `nat`，不破坏 Docker / K8s 网络；Docker `-p` 映射端口走 `FORWARD`，建议改为绑 `127.0.0.1` 或另行维护 `DOCKER-USER`。
+- **入站 + 转发显式隔离（兼容 Docker/K8s）**：`input` 链管宿主机入站；`forward` 链固定 `policy accept`，仅同步应急黑名单与显式 `DENY`（及其前置例外 `ALLOW`），既不破坏 Docker/K8s/CNI 正常转发，又能让跨环境 `DENY` 一并拦住 Docker `-p` 映射端口与 K8s NodePort。
 - **`mgmt_net` 安全护栏与校验**：`mgmt_net` 自动放行被管主机的真实 SSH 端口（控制台 `3001` 及其他管理/业务端口需在「访问策略」中单独放行）；保存 `mgmt_net` 时前置校验合法 CIDR，**禁止为空或填写 `0.0.0.0/0` / `::/0`**（纯内网可填管理机 `/32` 或 `10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16` 等私网段）。
 - **审批门禁与 RBAC 权限**：开启「生产环境强制审批」后，普通运维（`operator`）向 `prod` 下发须提交变更单（提交时自动冻结配置快照，审批后若草稿被改将拒绝下发以防漂移）；**超级管理员（`admin`）不受审批门禁限制，可直接执行下发/纠偏**。受限环境的 `operator` 仅可操作授权环境的主机与策略。
 - **并发调度与应急插队**：重型写操作（`apply` / `reconcile` / `remove`）按目标主机粒度加锁；只读任务（摸底/检查/审计/探测）与应急封 IP（`block_ip`）不会被长耗时全量下发阻塞。

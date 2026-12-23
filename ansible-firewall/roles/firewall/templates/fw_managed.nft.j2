@@ -1,5 +1,6 @@
 # 由 Ansible 生成，勿手改。源头：group_vars / host_vars 里的 fw_*_rules。
-# 只管宿主机入站（input），不碰 forward / nat，不动 Docker、kube-proxy、CNI 的链。
+# input 链管宿主机入站；forward 链固定 policy accept，仅同步应急黑名单与显式 DENY（及其前置例外 ALLOW），
+# 从而把 Docker -p 映射端口与 K8s NodePort 一并纳入跨环境隔离，且不破坏 Docker/K8s/CNI 正常转发。
 table inet {{ fw_table }} {}
 flush table inet {{ fw_table }}
 
@@ -71,6 +72,61 @@ table inet {{ fw_table }} {
 {% endfor %}
 {% if fw_log_drops and (fw_default_policy | default('accept')) == 'drop' %}
         limit rate 5/minute log prefix "fw_managed drop: " level info
+{% endif %}
+    }
+
+    # 转发链固定 policy accept：仅拦截应急黑名单与显式 DENY 规则（含前置例外 ALLOW），
+    # 覆盖 Docker -p 映射端口与 K8s NodePort，不影响同环境 Docker/K8s/CNI 正常转发。
+    chain forward {
+        type filter hook forward priority 0; policy accept;
+
+        ct state established,related accept
+        ip saddr @blocklist4 drop
+        ip6 saddr @blocklist6 drop
+{% set has_deny_rules = (fw_all_rules | selectattr('action', 'defined') | selectattr('action', 'equalto', 'deny') | list | length) > 0 %}
+{% if has_deny_rules %}
+{% for rule in fw_all_rules %}
+{%   if rule.name != 'ssh-from-mgmt' and not (rule.name is match('^intra-env-')) %}
+{%     set addrs = [] %}
+{%     for src in rule.sources %}
+{%       if src == 'any' %}
+{%         set _ = addrs.append('any') %}
+{%       else %}
+{%         set _ = addrs.extend(fw_zones[src]) %}
+{%       endif %}
+{%     endfor %}
+{%     set v4 = addrs | reject('search', ':') | reject('equalto', 'any') | unique | list %}
+{%     set v6 = addrs | select('search', ':') | unique | list %}
+{%     set ports = rule.ports | default([]) %}
+{%     set port_match = '' %}
+{%     if ports | length > 0 %}
+{%       set port_match = rule.proto ~ ' dport { ' ~ (ports | join(', ')) ~ ' } ' %}
+{%     elif rule.proto != 'any' %}
+{%       set port_match = 'meta l4proto ' ~ rule.proto ~ ' ' %}
+{%     endif %}
+{%     set rule_action = 'drop' if (rule.action | default('allow')) == 'deny' else 'accept' %}
+{%     set log_drops_here = (rule_action == 'drop' and fw_log_drops) %}
+{%     if 'any' in addrs %}
+{%       if log_drops_here %}
+        {{ port_match }}limit rate 5/minute log prefix "fw_managed drop: " level info
+{%       endif %}
+        {{ port_match }}counter {{ rule_action }} comment "{{ rule.name }}"
+{%     else %}
+{%       for addr in v4 %}
+{%         if log_drops_here %}
+        ip saddr {{ addr }} {{ port_match }}limit rate 5/minute log prefix "fw_managed drop: " level info
+{%         endif %}
+        ip saddr {{ addr }} {{ port_match }}counter {{ rule_action }} comment "{{ rule.name }}"
+{%       endfor %}
+{%       for addr in v6 %}
+{%         if log_drops_here %}
+        ip6 saddr {{ addr }} {{ port_match }}limit rate 5/minute log prefix "fw_managed drop: " level info
+{%         endif %}
+        ip6 saddr {{ addr }} {{ port_match }}counter {{ rule_action }} comment "{{ rule.name }}"
+{%       endfor %}
+{%     endif %}
+{%   endif %}
+{% endfor %}
 {% endif %}
     }
 }
