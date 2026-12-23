@@ -46,16 +46,26 @@ table inet {{ fw_table }} {
 {%     set port_match = 'meta l4proto ' ~ rule.proto ~ ' ' %}
 {%   endif %}
 {%   set rule_action = 'drop' if (rule.action | default('allow')) == 'deny' else 'accept' %}
-{%   set deny_log = ('limit rate 5/minute log prefix "fw_managed drop: " level info ') if (rule_action == 'drop' and fw_log_drops) else '' %}
+{%   set log_drops_here = (rule_action == 'drop' and fw_log_drops) %}
 {%   if 'any' in addrs %}
-        {{ port_match }}{{ deny_log }}counter {{ rule_action }} comment "{{ rule.name }}"
+{%     if log_drops_here %}
+        {{ port_match }}limit rate 5/minute log prefix "fw_managed drop: " level info
+{%     endif %}
+        {{ port_match }}counter {{ rule_action }} comment "{{ rule.name }}"
 {%   else %}
 {#     逐网段展开而非合并进匿名集合，避免跨地址簿网段重叠时老版本 nft 报 conflicting intervals #}
+{#     注意：limit log 必须单独一行，绝不能和 counter drop 写在同一行，否则超过限速后该规则会提前终止导致漏放！ #}
 {%     for addr in v4 %}
-        ip saddr {{ addr }} {{ port_match }}{{ deny_log }}counter {{ rule_action }} comment "{{ rule.name }}"
+{%       if log_drops_here %}
+        ip saddr {{ addr }} {{ port_match }}limit rate 5/minute log prefix "fw_managed drop: " level info
+{%       endif %}
+        ip saddr {{ addr }} {{ port_match }}counter {{ rule_action }} comment "{{ rule.name }}"
 {%     endfor %}
 {%     for addr in v6 %}
-        ip6 saddr {{ addr }} {{ port_match }}{{ deny_log }}counter {{ rule_action }} comment "{{ rule.name }}"
+{%       if log_drops_here %}
+        ip6 saddr {{ addr }} {{ port_match }}limit rate 5/minute log prefix "fw_managed drop: " level info
+{%       endif %}
+        ip6 saddr {{ addr }} {{ port_match }}counter {{ rule_action }} comment "{{ rule.name }}"
 {%     endfor %}
 {%   endif %}
 {% endfor %}

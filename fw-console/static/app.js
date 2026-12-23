@@ -451,7 +451,9 @@ function renderMatrix() {
       const denyItems = (state.matrixDeny[src.code] && state.matrixDeny[src.code][dst.code]) || [];
       if (isAccept) {
         if (denyItems.length) {
-          return `<td class="matrix-cell-deny">${denyItems.map((x) => `<span class="matrix-item">🔒 ${esc(x)}</span>`).join('')}</td>`;
+          const allowNote = allowItems.map((x) => `<span class="matrix-item">➡️ 例外放行: ${esc(x)}</span>`).join('');
+          const denyNote = denyItems.map((x) => `<span class="matrix-item">🔒 ${esc(x)}</span>`).join('');
+          return `<td class="matrix-cell-deny">${allowNote}${denyNote}</td>`;
         }
         if (allowItems.length) {
           return `<td class="${src.code === dst.code ? 'matrix-cell-self' : 'matrix-cell-allow'}">${allowItems.map((x) => `<span class="matrix-item">➡️ ${esc(x)}</span>`).join('')}</td>`;

@@ -199,25 +199,26 @@ def compile_firewall_plan() -> Dict[str, Any]:
                     "_desc": f"[#{p.get('priority', 100)}] {p['name']} (双向反向)",
                 })
 
-    # Intra-env allow-all appended after explicit policies so explicit DENY rules can override it
-    for h in hosts:
-        env_obj = env_map.get(h["env_code"])
-        if env_obj and env_obj["intra_allow_all"]:
-            ez = f"env_{_slug(h['env_code'])}"
-            if fw_zones.get(ez):
-                per_host_rules[h["name"]].append({
-                    "name": f"intra-env-{_slug(h['env_code'])}",
-                    "action": "allow",
-                    "priority": 9999,
-                    "proto": "any",
-                    "ports": [],
-                    "sources": [ez],
-                    "_desc": f"同环境({env_obj['name']})内默认互通",
-                })
-
     default_policy = (settings.get("fw_default_policy", "accept") or "accept").lower()
     if default_policy not in ("accept", "drop"):
         default_policy = "accept"
+
+    # Intra-env allow-all only needed in strict 'drop' mode (accept mode already allows by default)
+    if default_policy == "drop":
+        for h in hosts:
+            env_obj = env_map.get(h["env_code"])
+            if env_obj and env_obj["intra_allow_all"]:
+                ez = f"env_{_slug(h['env_code'])}"
+                if fw_zones.get(ez):
+                    per_host_rules[h["name"]].append({
+                        "name": f"intra-env-{_slug(h['env_code'])}",
+                        "action": "allow",
+                        "priority": 9999,
+                        "proto": "any",
+                        "ports": [],
+                        "sources": [ez],
+                        "_desc": f"同环境({env_obj['name']})内默认互通",
+                    })
 
     # Environment isolation matrix (supports both accept and drop default policy modes)
     env_codes = [e["code"] for e in envs]
@@ -604,9 +605,11 @@ def trace_packet(src_ip: str, dst_ip: str, proto: str = "tcp", port: int = 80) -
                     "steps": steps,
                 }
 
-    # Step 4: Intra-env allow all
+    # Step 4: Intra-env allow all (only applies in strict 'drop' mode)
+    settings = db.get_all_settings()
+    default_policy = (settings.get("fw_default_policy", "accept") or "accept").lower()
     dst_env = envs.get(dst_host["env_code"])
-    if src_host and dst_env and dst_env["intra_allow_all"] and src_host["env_code"] == dst_host["env_code"]:
+    if default_policy == "drop" and src_host and dst_env and dst_env["intra_allow_all"] and src_host["env_code"] == dst_host["env_code"]:
         steps.append({"stage": "同环境互通", "detail": f"环境 {dst_env['name']} 开启了「同环境默认互通」"})
         return {
             "verdict": "ALLOW",
@@ -616,8 +619,6 @@ def trace_packet(src_ip: str, dst_ip: str, proto: str = "tcp", port: int = 80) -
         }
 
     # Step 5: Default policy (accept = 隔离模式默认放行, drop = 白名单模式默认拒绝)
-    settings = db.get_all_settings()
-    default_policy = (settings.get("fw_default_policy", "accept") or "accept").lower()
     if default_policy == "accept":
         reason = f"未命中任何 DENY 策略（{proto.upper()}:{port}），触发默认放行 (policy accept)"
         steps.append({"stage": "默认策略 (policy accept)", "detail": reason})
