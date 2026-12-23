@@ -944,7 +944,7 @@ def _execute_task(task_id: int, action: str, target: str, params: Dict[str, Any]
 
             workdir = _build_runtime_dir()
             cmd = ["ansible-playbook", ACTION_PLAYBOOK[action]]
-            if action == "probe_topo":
+            if action in ("probe_topo", "discover", "check", "audit"):
                 cmd.extend(["-f", "10"])
             if target and target != "all":
                 cmd.extend(["--limit", f"env_{_slug(target[4:])}" if target.startswith("env:") else target])

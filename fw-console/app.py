@@ -643,20 +643,23 @@ def api_my_ip(_: Dict[str, Any] = Depends(require_auth)):
 def api_run_task(req: RunTaskReq, user: Dict[str, Any] = Depends(require_auth)):
     if req.action in ("apply", "reconcile", "block_ip") and user["role"] not in ("admin", "operator"):
         raise HTTPException(status_code=403, detail="当前角色无权执行下发或封禁操作")
-    # Check env-level RBAC permission
+    # Check env-level RBAC permission (supports env:xxx, single host, or comma-separated hosts)
+    all_hosts = db.list_hosts()
     if req.target.startswith("env:") and not _env_allowed(user, req.target[4:]):
         raise HTTPException(status_code=403, detail=f"当前账号无权操作环境 {req.target[4:]}")
+    target_names = set()
     if req.target != "all" and not req.target.startswith("env:"):
-        h = next((x for x in db.list_hosts() if x["name"] == req.target), None)
-        if h and not _env_allowed(user, h["env_code"]):
-            raise HTTPException(status_code=403, detail=f"当前账号无权操作环境 {h['env_code']} 的主机 {req.target}")
+        target_names = {x.strip() for x in req.target.split(",") if x.strip()}
+        for h in all_hosts:
+            if h["name"] in target_names and not _env_allowed(user, h["env_code"]):
+                raise HTTPException(status_code=403, detail=f"当前账号无权操作环境 {h['env_code']} 的主机 {h['name']}")
     # Production approval gate
     settings = db.get_all_settings()
     if req.action == "apply" and settings.get("require_approval_prod", "false").lower() == "true":
         hits_prod = (
             req.target == "all"
             or req.target == "env:prod"
-            or any(h["name"] == req.target and h["env_code"] == "prod" for h in db.list_hosts())
+            or any(h["name"] in target_names and h["env_code"] == "prod" for h in all_hosts)
         )
         if hits_prod:
             raise HTTPException(

@@ -237,7 +237,37 @@ async function testAlert() {
 }
 
 // --- Hosts ---
-function currentHostTarget() { return state.activeEnvFilter === 'all' ? 'all' : `env:${state.activeEnvFilter}`; }
+function getSelectedHostNames() {
+  return Array.from(document.querySelectorAll('.host-cb:checked')).map((c) => c.value);
+}
+
+function updateScopedButtons() {
+  const sel = getSelectedHostNames();
+  const scopeLabel = sel.length
+    ? `选中 (${sel.length})`
+    : (state.activeEnvFilter === 'all'
+      ? `全部 (${state.hosts.length})`
+      : `当前环境 (${state.hosts.filter((h) => h.env_code === state.activeEnvFilter).length})`);
+  const dBtn = document.getElementById('btn-scoped-discover');
+  const pBtn = document.getElementById('btn-scoped-probe');
+  const cBtn = document.getElementById('btn-scoped-check');
+  const aBtn = document.getElementById('btn-scoped-apply');
+  if (dBtn) dBtn.textContent = `🔍 摸底${scopeLabel}`;
+  if (pBtn) pBtn.textContent = `📡 探测${scopeLabel}`;
+  if (cBtn) cBtn.textContent = `📋 检查${scopeLabel}`;
+  if (aBtn) aBtn.textContent = `🚀 下发${scopeLabel}`;
+}
+
+function toggleAllHosts(checked) {
+  document.querySelectorAll('.host-cb').forEach((cb) => { cb.checked = checked; });
+  updateScopedButtons();
+}
+
+function currentHostTarget() {
+  const sel = getSelectedHostNames();
+  if (sel.length) return sel.join(',');
+  return state.activeEnvFilter === 'all' ? 'all' : `env:${state.activeEnvFilter}`;
+}
 function runScopedTask(action) { runTask(action, currentHostTarget()); }
 
 function renderHostFilters() {
@@ -259,13 +289,16 @@ function renderHosts() {
   const list = state.activeEnvFilter === 'all' ? state.hosts : state.hosts.filter((h) => h.env_code === state.activeEnvFilter);
   const tbody = document.getElementById('hosts-tbody');
   const empty = document.getElementById('hosts-empty');
-  if (!list.length) { tbody.innerHTML = ''; empty.classList.remove('hidden'); return; }
+  const allCb = document.getElementById('host-check-all');
+  if (allCb) allCb.checked = false;
+  if (!list.length) { tbody.innerHTML = ''; empty.classList.remove('hidden'); updateScopedButtons(); return; }
   empty.classList.add('hidden');
   tbody.innerHTML = list.map((h) => {
     const tags = (h.tags || []).map((t) => `<span class="tag">${esc(t)}</span>`).join('') || '<span class="muted">-</span>';
     const hs = h.health_status || 'unknown';
     return `
       <tr>
+        <td><input type="checkbox" class="host-cb" value="${esc(h.name)}" onchange="updateScopedButtons()" /></td>
         <td><strong>${esc(h.name)}</strong>${h.notes ? `<div class="muted">${esc(h.notes)}</div>` : ''}</td>
         <td>${envBadge(h.env_code)}</td>
         <td><code>${esc(h.ip)}:${h.ssh_port}</code></td>
@@ -285,6 +318,7 @@ function renderHosts() {
       </tr>
     `;
   }).join('');
+  updateScopedButtons();
 }
 
 function openHostPreview(hostName) {

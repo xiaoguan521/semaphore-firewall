@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>防火墙集中管理控制台</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261223e" />
+  <link rel="stylesheet" href="/static/style.css?v=20261223f" />
 </head>
 <body>
   <!-- 登录页 -->
@@ -142,9 +142,10 @@
         <div class="toolbar">
           <div class="env-filters" id="host-env-filters"></div>
           <div class="header-actions">
-            <button class="btn btn-default btn-sm" onclick="runScopedTask('discover')">🔍 摸底当前范围</button>
-            <button class="btn btn-default btn-sm" onclick="runScopedTask('check')">📋 检查(diff)</button>
-            <button class="btn btn-danger btn-sm" onclick="confirmApply(currentHostTarget())">🚀 安全下发</button>
+            <button class="btn btn-default btn-sm" id="btn-scoped-discover" onclick="runScopedTask('discover')">🔍 批量摸底</button>
+            <button class="btn btn-default btn-sm" id="btn-scoped-probe" onclick="runScopedTask('probe_topo')">📡 批量探测</button>
+            <button class="btn btn-default btn-sm" id="btn-scoped-check" onclick="runScopedTask('check')">📋 批量检查(diff)</button>
+            <button class="btn btn-danger btn-sm" id="btn-scoped-apply" onclick="confirmApply(currentHostTarget())">🚀 安全下发</button>
           </div>
         </div>
 
@@ -152,6 +153,7 @@
           <table class="table">
             <thead>
               <tr>
+                <th style="width:36px;"><input type="checkbox" id="host-check-all" onchange="toggleAllHosts(this.checked)" /></th>
                 <th>主机名</th>
                 <th>所属环境</th>
                 <th>IP : 端口</th>
@@ -838,6 +840,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=20261223e"></script>
+  <script src="/static/app.js?v=20261223f"></script>
 </body>
 </html>
