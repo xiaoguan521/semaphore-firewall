@@ -6,9 +6,13 @@ services:
     image: fw-console:local
     container_name: fw-console
     restart: unless-stopped
-    network_mode: bridge
-    ports:
-      - "127.0.0.1:3001:8080"
+    network_mode: host
+    command: ["uvicorn", "app:app", "--host", "127.0.0.1", "--port", "3001"]
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3001/api/ping', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
     volumes:
       - ./data/fw-console:/app/data
     environment:

@@ -42,16 +42,21 @@ EOF
   echo ">>> 已生成管理员密码: ${ADMIN_PASS}  （请妥善保存，也保存在 /opt/fw-console/.env）"
 fi
 
-# 3. 写入单容器 compose.yaml
+# 3. 写入单容器 compose.yaml（host 网络，避免 Docker 网桥动态变网段导致 SSH 被拦）
 cat > compose.yaml <<'EOF'
 services:
   fw-console:
     image: harbor.sjgjj.cn:10443/firewall/fw-console:latest
     container_name: fw-console
     restart: unless-stopped
-    ports:
-      # 默认只绑本机回环；对外请走 SSH 隧道或 HTTPS 反向代理，不要裸露 HTTP
-      - "127.0.0.1:3001:8080"
+    network_mode: host
+    # 默认只绑本机回环；对外请走 SSH 隧道或 HTTPS 反向代理，不要裸露 HTTP
+    command: ["uvicorn", "app:app", "--host", "127.0.0.1", "--port", "3001"]
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3001/api/ping', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
     volumes:
       - ./data/fw-console:/app/data
     environment:
