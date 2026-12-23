@@ -265,6 +265,15 @@ class TestFirewallConsoleCore(unittest.TestCase):
         db.finish_task(rtid, "success", "ok")
         self.assertEqual(runner.trace_packet("192.168.100.8", "10.10.1.21", "tcp", 22)["verdict"], "ALLOW")
 
+    def test_start_task_action_playbook_defined_for_all_actions(self):
+        with patch.object(runner.threading, "Thread") as mock_thread:
+            for act in ("discover", "check", "apply", "audit", "reconcile", "probe_topo", "remove"):
+                tid = runner.start_task(act, target="all", triggered_by="admin")
+                self.assertIsInstance(tid, int)
+            self.assertEqual(mock_thread.call_count, 7)
+            with self.assertRaises(ValueError):
+                runner.start_task("invalid_action", target="all")
+
 
 if __name__ == "__main__":
     unittest.main()

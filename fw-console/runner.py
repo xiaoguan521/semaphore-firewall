@@ -27,6 +27,17 @@ _PROCS_LOCK = threading.Lock()
 
 WRITE_LOCKED_ACTIONS = {"apply", "reconcile", "remove"}
 
+ACTION_PLAYBOOK = {
+    "discover": "playbooks/discover.yml",
+    "check": "playbooks/check.yml",
+    "apply": "playbooks/apply.yml",
+    "audit": "playbooks/audit.yml",
+    "block_ip": "playbooks/block-ip.yml",
+    "reconcile": "playbooks/apply.yml",
+    "probe_topo": "playbooks/discover_connections.yml",
+    "remove": "playbooks/remove.yml",
+}
+
 
 @contextmanager
 def _acquire_host_locks(host_names: List[str]):

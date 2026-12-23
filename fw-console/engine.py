@@ -49,17 +49,6 @@ def _ports_covered(hi_ports: List[Any], lo_ports: List[Any]) -> bool:
             merged.append((a, b))
     return all(any(ma <= la and lb <= mb for ma, mb in merged) for la, lb in lo_ranges)
 
-ACTION_PLAYBOOK = {
-    "discover": "playbooks/discover.yml",
-    "check": "playbooks/check.yml",
-    "apply": "playbooks/apply.yml",
-    "audit": "playbooks/audit.yml",
-    "block_ip": "playbooks/block-ip.yml",
-    "reconcile": "playbooks/apply.yml",
-    "probe_topo": "playbooks/discover_connections.yml",
-    "remove": "playbooks/remove.yml",
-}
-
 
 def _to_cidr(ip: str) -> str:
     ip = ip.strip()
