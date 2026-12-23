@@ -70,7 +70,23 @@ function fmtTime(ts) {
 }
 
 function esc(str) {
-  return String(str ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+// Safe escaping for single-quoted JS string literals embedded inside HTML onclick="..." attributes
+function escJs(str) {
+  return esc(
+    String(str ?? '')
+      .replace(/\\/g, '\\\\')
+      .replace(/'/g, "\\'")
+      .replace(/\r/g, '\\r')
+      .replace(/\n/g, '\\n')
+  );
 }
 
 function showLogin() {
@@ -278,7 +294,7 @@ function renderHostFilters() {
   const wrap = document.getElementById('host-env-filters');
   const pills = [{ code: 'all', label: `全部环境 (${state.hosts.length})` }];
   state.envs.forEach((e) => pills.push({ code: e.code, label: `${e.name} (${e.host_count})` }));
-  wrap.innerHTML = pills.map((p) => `<button class="filter-pill ${state.activeEnvFilter === p.code ? 'active' : ''}" onclick="setEnvFilter('${esc(p.code)}')">${esc(p.label)}</button>`).join('');
+  wrap.innerHTML = pills.map((p) => `<button class="filter-pill ${state.activeEnvFilter === p.code ? 'active' : ''}" onclick="setEnvFilter('${escJs(p.code)}')">${esc(p.label)}</button>`).join('');
 }
 
 function setEnvFilter(code) { state.activeEnvFilter = code; renderHostFilters(); renderHosts(); }
@@ -311,13 +327,13 @@ function renderHosts() {
         <td><span class="muted">${esc(h.last_info || '未摸底')}</span></td>
         <td>
           <div class="ops-cell">
-            <button class="btn btn-default btn-xs" onclick="openHostPreview('${esc(h.name)}')">生效规则</button>
-            <button class="btn btn-default btn-xs" onclick="runTask('discover', '${esc(h.name)}')">摸底</button>
-            <button class="btn btn-default btn-xs" onclick="runTask('check', '${esc(h.name)}')">检查</button>
-            <button class="btn btn-danger btn-xs" onclick="confirmApply('${esc(h.name)}')">下发</button>
-            <button class="btn btn-default btn-xs" onclick="confirmRemove('${esc(h.name)}')">撤回</button>
+            <button class="btn btn-default btn-xs" onclick="openHostPreview('${escJs(h.name)}')">生效规则</button>
+            <button class="btn btn-default btn-xs" onclick="runTask('discover', '${escJs(h.name)}')">摸底</button>
+            <button class="btn btn-default btn-xs" onclick="runTask('check', '${escJs(h.name)}')">检查</button>
+            <button class="btn btn-danger btn-xs" onclick="confirmApply('${escJs(h.name)}')">下发</button>
+            <button class="btn btn-default btn-xs" onclick="confirmRemove('${escJs(h.name)}')">撤回</button>
             <button class="btn btn-default btn-xs" onclick="openHostModal(${h.id})">编辑</button>
-            <button class="btn btn-default btn-xs" onclick="deleteHost(${h.id}, '${esc(h.name)}')">删除</button>
+            <button class="btn btn-default btn-xs" onclick="deleteHost(${h.id}, '${escJs(h.name)}')">删除</button>
           </div>
         </td>
       </tr>
@@ -409,7 +425,7 @@ function renderEnvs() {
       <div class="zone-card" style="border-left: 4px solid ${esc(e.color)}">
         <div class="zone-head">
           <div><div class="zone-title">${esc(e.name)} <span class="zone-code">(${esc(e.code)})</span></div><div class="muted" style="margin-top:4px;">${e.host_count} 台 · ${intra}</div></div>
-          <div class="ops-cell"><button class="btn btn-default btn-xs" onclick="openEnvModal('${esc(e.code)}')">编辑</button><button class="btn btn-default btn-xs" onclick="deleteEnv('${esc(e.code)}')">删除</button></div>
+          <div class="ops-cell"><button class="btn btn-default btn-xs" onclick="openEnvModal('${escJs(e.code)}')">编辑</button><button class="btn btn-default btn-xs" onclick="deleteEnv('${escJs(e.code)}')">删除</button></div>
         </div>
         ${e.description ? `<div class="zone-desc">${esc(e.description)}</div>` : ''}
         <div class="cidr-list">${cidrs}</div>
@@ -561,7 +577,7 @@ function renderPolicies() {
       <td><div class="flow-pill">${envBadge(e.code)} <span class="arrow-bi">⇄ 双向</span> ${envBadge(e.code)}</div></td>
       <td><code>ANY (全部)</code></td>
       <td><span class="muted">内置</span></td>
-      <td><button class="btn btn-default btn-xs" onclick="openEnvModal('${esc(e.code)}')">调整开关</button></td>
+      <td><button class="btn btn-default btn-xs" onclick="openEnvModal('${escJs(e.code)}')">调整开关</button></td>
     </tr>
   `).join('');
 
@@ -614,7 +630,7 @@ function renderPolicyValueHint(side) {
     state.hosts.forEach((h) => (h.tags || []).forEach((t) => s.add(t)));
     items = Array.from(s).map((t) => ({ val: t, text: t }));
   }
-  chipsEl.innerHTML = items.map((i) => `<button type="button" class="chip" onclick="appendPolicyVal('${side}', '${esc(i.val)}')">+ ${esc(i.text)}</button>`).join('');
+  chipsEl.innerHTML = items.map((i) => `<button type="button" class="chip" onclick="appendPolicyVal('${escJs(side)}', '${escJs(i.val)}')">+ ${esc(i.text)}</button>`).join('');
 }
 
 function appendPolicyVal(side, val) {
@@ -679,7 +695,11 @@ function renderChangesAndSnaps() {
     cempty.classList.add('hidden');
     cbody.innerHTML = state.changes.map((c) => {
       const ds = c.diff_summary || {};
-      const sumTxt = `+${(ds.added || []).length} / -${(ds.removed || []).length} / ~${(ds.modified || []).length}`;
+      const extraBits = [];
+      if (ds.zones_changed?.length) extraBits.push(`地址簿×${ds.zones_changed.length}`);
+      if (ds.envs_changed?.length) extraBits.push(`环境×${ds.envs_changed.length}`);
+      if (ds.default_policy_changed) extraBits.push(`兜底:${ds.default_policy_changed.before}→${ds.default_policy_changed.after}`);
+      const sumTxt = `+${(ds.added || []).length} / -${(ds.removed || []).length} / ~${(ds.modified || []).length}` + (extraBits.length ? ` (${extraBits.join(', ')})` : '');
       const ops = c.status === 'pending'
         ? `<button class="btn btn-primary btn-xs" onclick="approveChange(${c.id})">通过</button> <button class="btn btn-danger btn-xs" onclick="rejectChange(${c.id})">驳回</button>`
         : (c.status === 'approved' ? `<button class="btn btn-danger btn-xs" onclick="applyChange(${c.id})">🚀 下发执行</button>` : (c.applied_task_id ? `<button class="btn btn-default btn-xs" onclick="openLogDrawer(${c.applied_task_id})">看日志</button>` : '-'));
@@ -698,7 +718,7 @@ function renderChangesAndSnaps() {
         <td>${esc(s.created_by)}</td><td>${fmtTime(s.created_at)}</td>
         <td><div class="ops-cell">
           <button class="btn btn-default btn-xs" onclick="viewSnapDiff(${s.id})">对比当前草稿</button>
-          <button class="btn btn-danger btn-xs" onclick="rollbackSnap(${s.id}, '${esc(s.label)}')">一键回滚</button>
+          <button class="btn btn-danger btn-xs" onclick="rollbackSnap(${s.id}, '${escJs(s.label)}')">一键回滚</button>
         </div></td>
       </tr>
     `).join('');
@@ -786,6 +806,10 @@ function openDiscoveredModal() {
     pInput.value = state.settings.probe_ports || '22,80,443,3306,5432,6379,5672,8080,8443,9000,9092,9100,9200,6443,2379';
     renderProbePortChips();
   }
+  const activeCb = document.getElementById('probe-active-scan');
+  if (activeCb) {
+    activeCb.checked = (state.settings.probe_active_scan ?? 'true') !== 'false';
+  }
   const tbody = document.getElementById('disc-tbody');
   const empty = document.getElementById('disc-empty');
   if (!state.discoveredLinks.length) {
@@ -809,16 +833,19 @@ function openDiscoveredModal() {
 
 async function saveProbePorts() {
   const val = (document.getElementById('probe-ports-input')?.value || '').trim();
+  const activeScan = document.getElementById('probe-active-scan')?.checked ?? true;
   if (!val) return toast('请填写至少一个端口');
   try {
-    await api('/api/settings', { method: 'PUT', body: JSON.stringify({ probe_ports: val }) });
-    toast('探测端口列表已保存，下次运行「自探测互通关系」立即生效');
+    await api('/api/settings', { method: 'PUT', body: JSON.stringify({ probe_ports: val, probe_active_scan: activeScan }) });
+    toast(`探测配置已保存（${activeScan ? '被动+主动并发探测' : '仅被动 ss 零发包采集'}），下次探测立即生效`);
     await loadAll();
     const pInput = document.getElementById('probe-ports-input');
     if (pInput) {
       pInput.value = state.settings.probe_ports || val;
       renderProbePortChips();
     }
+    const activeCb = document.getElementById('probe-active-scan');
+    if (activeCb) activeCb.checked = (state.settings.probe_active_scan ?? 'true') !== 'false';
   } catch (e) { toast(e.message); }
 }
 
@@ -892,12 +919,19 @@ async function viewSnapDiff(id) {
   if (df.added?.length) parts.push(`<div class="diff-section"><strong>➕ 新增策略 (${df.added.length})</strong>${df.added.map((p) => `<div class="diff-add">+ [${esc(p.action)}] ${esc(p.name)} (${esc(p.src_type)}:${esc(p.src_value)} → ${esc(p.dst_type)}:${esc(p.dst_value)})</div>`).join('')}</div>`);
   if (df.removed?.length) parts.push(`<div class="diff-section"><strong>➖ 删除策略 (${df.removed.length})</strong>${df.removed.map((p) => `<div class="diff-del">- [${esc(p.action)}] ${esc(p.name)}</div>`).join('')}</div>`);
   if (df.modified?.length) parts.push(`<div class="diff-section"><strong>✏️ 修改策略 (${df.modified.length})</strong>${df.modified.map((m) => `<div class="diff-mod">~ <strong>${esc(m.name)}</strong>: ${esc(JSON.stringify(m.changes))}</div>`).join('')}</div>`);
+  if (df.zones_changed?.length) parts.push(`<div class="diff-section"><strong>🌐 地址簿变更 (${df.zones_changed.length})</strong>${df.zones_changed.map((z) => `<div class="diff-mod">~ <strong>${esc(z.name)}</strong>: ${esc(JSON.stringify(z.before))} → ${esc(JSON.stringify(z.after))}</div>`).join('')}</div>`);
+  if (df.envs_changed?.length) parts.push(`<div class="diff-section"><strong>🏷️ 环境配置变更 (${df.envs_changed.length})</strong>${df.envs_changed.map((e) => `<div class="diff-mod">~ <strong>${esc(e.code)}</strong>: ${esc(JSON.stringify(e.before))} → ${esc(JSON.stringify(e.after))}</div>`).join('')}</div>`);
+  if (df.default_policy_changed) parts.push(`<div class="diff-section"><strong>🛡️ 兜底策略变更</strong><div class="diff-mod">~ fw_default_policy: ${esc(df.default_policy_changed.before)} → ${esc(df.default_policy_changed.after)}</div></div>`);
   document.getElementById('diff-body').innerHTML = parts.join('') || '<div class="muted" style="padding:16px 0;">✅ 当前草稿与该快照完全一致，无任何差异。</div>';
   document.getElementById('diff-modal').classList.remove('hidden');
 }
 async function rollbackSnap(id, label) {
-  if (!confirm(`确定将当前策略与外部地址簿一键回滚到快照「${label}」吗？（系统会自动先备份当前版本）`)) return;
-  try { await api(`/api/snapshots/${id}/rollback`, { method: 'POST' }); toast('已回滚至历史快照'); await loadAll(); } catch (e) { toast(e.message); }
+  if (!confirm(`确定将当前策略、环境与外部地址簿一键回滚到快照「${label}」吗？（系统会自动先备份当前版本；回滚后需重新执行「检查/下发」才会生效到服务器）`)) return;
+  try {
+    await api(`/api/snapshots/${id}/rollback`, { method: 'POST' });
+    toast('已回滚控制台配置草稿，请前往「服务器」执行「检查」并「下发」使服务器生效');
+    await loadAll();
+  } catch (e) { toast(e.message); }
 }
 
 // --- Zones, Block, Tasks, RBAC & Audit ---
@@ -906,7 +940,7 @@ function renderZones() {
     <div class="zone-card ${z.name === 'mgmt_net' ? 'zone-mgmt' : ''}">
       <div class="zone-head">
         <div><div class="zone-title">${esc(z.label)}</div><div class="zone-code">${esc(z.name)}</div></div>
-        <div class="ops-cell"><button class="btn btn-default btn-xs" onclick="openZoneModal('${esc(z.name)}')">编辑</button>${z.name === 'mgmt_net' ? '' : `<button class="btn btn-default btn-xs" onclick="deleteZone('${esc(z.name)}')">删除</button>`}</div>
+        <div class="ops-cell"><button class="btn btn-default btn-xs" onclick="openZoneModal('${escJs(z.name)}')">编辑</button>${z.name === 'mgmt_net' ? '' : `<button class="btn btn-default btn-xs" onclick="deleteZone('${escJs(z.name)}')">删除</button>`}</div>
       </div>
       ${z.description ? `<div class="zone-desc">${esc(z.description)}</div>` : ''}
       <div class="cidr-list">${(z.cidrs || []).map((c) => `<span class="cidr-pill">${esc(c)}</span>`).join('')}</div>
@@ -1001,7 +1035,7 @@ function renderAuditPage() {
   if (!state.users.length) { ubody.innerHTML = ''; uempty.classList.remove('hidden'); }
   else {
     uempty.classList.add('hidden');
-    ubody.innerHTML = state.users.map((u) => `<tr><td><strong>${esc(u.username)}</strong></td><td>${esc(u.display_name)}</td><td><span class="tag">${esc(u.role)}</span></td><td>${u.enabled ? '<span class="badge badge-online">启用</span>' : '<span class="badge badge-offline">禁用</span>'}</td><td>${fmtTime(u.created_at)}</td><td>${u.username === state.user?.username ? '<span class="muted">当前账号</span>' : `<button class="btn btn-default btn-xs" onclick="deleteUser(${u.id}, '${esc(u.username)}')">删除</button>`}</td></tr>`).join('');
+    ubody.innerHTML = state.users.map((u) => `<tr><td><strong>${esc(u.username)}</strong></td><td>${esc(u.display_name)}</td><td><span class="tag">${esc(u.role)}</span></td><td>${u.enabled ? '<span class="badge badge-online">启用</span>' : '<span class="badge badge-offline">禁用</span>'}</td><td>${fmtTime(u.created_at)}</td><td>${u.username === state.user?.username ? '<span class="muted">当前账号</span>' : `<button class="btn btn-default btn-xs" onclick="deleteUser(${u.id}, '${escJs(u.username)}')">删除</button>`}</td></tr>`).join('');
   }
   const abody = document.getElementById('audit-tbody');
   const aempty = document.getElementById('audit-empty');
@@ -1100,7 +1134,7 @@ function renderTopoTabs() {
   const envs = state.topology.envs || [];
   const tabs = [{ code: 'all', label: `🌐 全局所有环境 (${(state.topology.nodes || []).length})` }];
   envs.forEach((e) => tabs.push({ code: e.code, label: `🏢 ${e.name} (${(state.topology.nodes || []).filter((n) => n.env_code === e.code).length})` }));
-  wrap.innerHTML = tabs.map((t) => `<button class="filter-pill ${state.activeTopoTab === t.code ? 'active' : ''}" onclick="setTopoTab('${esc(t.code)}')">${esc(t.label)}</button>`).join('');
+  wrap.innerHTML = tabs.map((t) => `<button class="filter-pill ${state.activeTopoTab === t.code ? 'active' : ''}" onclick="setTopoTab('${escJs(t.code)}')">${esc(t.label)}</button>`).join('');
   document.getElementById('topo-cross-wrap')?.classList.toggle('hidden', state.activeTopoTab === 'all');
 }
 function setTopoTab(code) { state.activeTopoTab = code; state.selectedTopoNode = null; state.selectedTopoEdge = null; document.getElementById('topo-detail').classList.add('hidden'); renderTopoTabs(); renderTopology(); }
@@ -1140,8 +1174,8 @@ function applyTopoHighlight() {
       const actBadge = (d.action || 'allow') === 'deny' ? '<span class="badge badge-deny">DENY</span>' : '<span class="badge badge-allow">ALLOW</span>';
       const dirBadge = d.direction === 'bidirectional' ? '<span class="tag tag-purple">双向</span>' : '<span class="tag">单向</span>';
       const portTxt = (d.ports || []).length ? `${String(d.proto || 'tcp').toUpperCase()} : ${d.ports.join(', ')}` : `${String(d.proto || 'any').toUpperCase()} (全部)`;
-      const editBtn = d.is_intra ? `<button class="btn btn-default btn-xs" onclick="openEnvModal('${esc(d.env_code || '')}')">调整环境互通</button>` : (d.id != null ? `<button class="btn btn-primary btn-xs" onclick="openPolicyModal(${d.id})">✏️ 编辑此策略</button>` : '');
-      const prevBtn = !eDst.startsWith('__ext__:') && state.topoMode === 'host' ? `<button class="btn btn-default btn-xs" onclick="openHostPreview('${esc(eDst)}')">查看 ${esc(eDst)} 规则</button>` : '';
+      const editBtn = d.is_intra ? `<button class="btn btn-default btn-xs" onclick="openEnvModal('${escJs(d.env_code || '')}')">调整环境互通</button>` : (d.id != null ? `<button class="btn btn-primary btn-xs" onclick="openPolicyModal(${d.id})">✏️ 编辑此策略</button>` : '');
+      const prevBtn = !eDst.startsWith('__ext__:') && state.topoMode === 'host' ? `<button class="btn btn-default btn-xs" onclick="openHostPreview('${escJs(eDst)}')">查看 ${esc(eDst)} 规则</button>` : '';
       return `<div class="edge-rule-card"><div class="edge-rule-main"><div>${actBadge} <strong>${esc(d.name)}</strong> ${dirBadge} <code>${esc(portTxt)}</code></div><div class="muted">${esc(d.description || '')}</div></div><div class="ops-cell">${editBtn}${prevBtn}</div></div>`;
     }).join('');
     document.getElementById('topo-detail-body').innerHTML = `<div style="grid-column:1/-1;">${cardsHtml || '<div class="muted">无关联详情</div>'}</div>`;
@@ -1306,7 +1340,7 @@ function renderTopology() {
     else if (e.cross_env) { stroke = '#ea580c'; me = 'url(#arr-cross)'; }
     const label = (e.labels || []).join(' '); const lw = Math.max(48, label.length * 6.8 + 12);
     const eAct = e.action || 'allow';
-    return `<g class="topo-edge-group ${!showLabels && visibleEdges.length > 25 ? 'topo-edge-soft' : ''}" data-src="${esc(e.src)}" data-dst="${esc(e.dst)}" data-dir="${esc(e.direction)}" data-act="${esc(eAct)}" data-idx="${idx}" onclick="event.stopPropagation(); selectTopoEdge('${esc(e.src)}','${esc(e.dst)}','${esc(e.direction)}','${esc(eAct)}')"><path d="${pathD}" fill="none" stroke="transparent" stroke-width="14" stroke-linecap="round"/><path class="edge-visible" d="${pathD}" fill="none" stroke="${stroke}" stroke-width="1.8" ${dash} marker-end="${me}" ${ms}/><g class="topo-edge-label ${showLabels ? '' : 'label-hidden'}"><rect x="${(lx - lw / 2).toFixed(1)}" y="${(ly - 10).toFixed(1)}" width="${lw.toFixed(1)}" height="19" rx="5" fill="#fff" stroke="${stroke}" stroke-width="1"/><text x="${lx.toFixed(1)}" y="${(ly + 3.5).toFixed(1)}" text-anchor="middle" font-size="10.5" font-weight="600" fill="${stroke}">${esc(label)}</text></g></g>`;
+    return `<g class="topo-edge-group ${!showLabels && visibleEdges.length > 25 ? 'topo-edge-soft' : ''}" data-src="${esc(e.src)}" data-dst="${esc(e.dst)}" data-dir="${esc(e.direction)}" data-act="${esc(eAct)}" data-idx="${idx}" onclick="event.stopPropagation(); selectTopoEdge('${escJs(e.src)}','${escJs(e.dst)}','${escJs(e.direction)}','${escJs(eAct)}')"><path d="${pathD}" fill="none" stroke="transparent" stroke-width="14" stroke-linecap="round"/><path class="edge-visible" d="${pathD}" fill="none" stroke="${stroke}" stroke-width="1.8" ${dash} marker-end="${me}" ${ms}/><g class="topo-edge-label ${showLabels ? '' : 'label-hidden'}"><rect x="${(lx - lw / 2).toFixed(1)}" y="${(ly - 10).toFixed(1)}" width="${lw.toFixed(1)}" height="19" rx="5" fill="#fff" stroke="${stroke}" stroke-width="1"/><text x="${lx.toFixed(1)}" y="${(ly + 3.5).toFixed(1)}" text-anchor="middle" font-size="10.5" font-weight="600" fill="${stroke}">${esc(label)}</text></g></g>`;
   }).join('');
 
   // Optional packet tracer overlay line

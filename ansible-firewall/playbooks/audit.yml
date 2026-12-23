@@ -37,7 +37,7 @@
       changed_when: false
       failed_when: false
 
-    - name: 输出结构化审计结果
+    - name: 输出结构化审计结果（Base64 编码避免日志特殊字符截断 JSON）
       ansible.builtin.debug:
         msg:
-          - "__FW_AUDIT__:{{ {'host': inventory_hostname, 'table_rc': fw_current.rc, 'table_lines': fw_current.stdout_lines | default([]), 'fw_services': fw_existing_fw.stdout_lines | default([]), 'cfg_sha': (fw_cfg_sha.stdout.split()[0] if fw_cfg_sha.rc == 0 and fw_cfg_sha.stdout else ''), 'drop_logs': fw_drop_logs.stdout_lines | default([]), 'listen': fw_listen.stdout_lines | default([])} | to_json }}"
+          - "__FW_AUDIT_B64__:{{ {'host': inventory_hostname, 'table_rc': fw_current.rc, 'table_lines': fw_current.stdout_lines | default([]), 'fw_services': fw_existing_fw.stdout_lines | default([]), 'cfg_sha': (fw_cfg_sha.stdout.split()[0] if fw_cfg_sha.rc == 0 and fw_cfg_sha.stdout else ''), 'drop_logs': fw_drop_logs.stdout_lines | default([]), 'listen': fw_listen.stdout_lines | default([])} | to_json | b64encode }}"

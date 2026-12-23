@@ -1,15 +1,19 @@
+import csv
 import hashlib
 import hmac
+import io
+import ipaddress
 import os
 import re
+import sys
 import threading
 import time
-import urllib.request
+from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import Cookie, Depends, FastAPI, HTTPException, Response
+from fastapi import Cookie, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -19,9 +23,26 @@ import runner
 
 APP_DIR = Path(__file__).parent
 STATIC_DIR = APP_DIR / "static"
-SESSION_SECRET = os.environ.get("FW_SECRET_KEY") or os.environ.get("SEMAPHORE_ACCESS_KEY_ENCRYPTION") or "fw-session-secret"
+_RAW_SECRET = os.environ.get("FW_SECRET_KEY") or os.environ.get("SEMAPHORE_ACCESS_KEY_ENCRYPTION")
+SESSION_SECRET = _RAW_SECRET or "fw-session-secret"
 
-app = FastAPI(title="防火墙集中管理控制台", docs_url=None, redoc_url=None)
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    if not _RAW_SECRET:
+        print(
+            "[WARNING] 未配置 FW_SECRET_KEY / SEMAPHORE_ACCESS_KEY_ENCRYPTION，当前正使用默认弱密钥，生产环境请务必在 .env 中设置！",
+            file=sys.stderr,
+        )
+    db.init_db()
+    db.cleanup_stale_running_tasks()
+    db.cleanup_old_records()
+    runner.cleanup_stale_workdirs()
+    threading.Thread(target=_scheduler_loop, daemon=True).start()
+    yield
+
+
+app = FastAPI(title="防火墙集中管理控制台", docs_url=None, redoc_url=None, lifespan=lifespan)
 
 
 def _sign_token(username: str, role: str) -> str:
@@ -72,22 +93,60 @@ def _env_allowed(user: Dict[str, Any], env_code: str) -> bool:
     return "*" in allowed or env_code in allowed
 
 
+def _assert_env_allowed(user: Dict[str, Any], env_code: str):
+    if not _env_allowed(user, env_code):
+        raise HTTPException(status_code=403, detail=f"当前账号无权操作环境 {env_code}")
+
+
+def _assert_policy_envs_allowed(user: Dict[str, Any], policy_data: Dict[str, Any]):
+    allowed = user.get("allowed_envs") or ["*"]
+    if "*" in allowed:
+        return
+    hosts = db.list_hosts(include_secret=False)
+    host_env_map = {h["name"]: h["env_code"] for h in hosts}
+    touched_envs = set()
+    for t_key, v_key in (("src_type", "src_value"), ("dst_type", "dst_value")):
+        otype = policy_data.get(t_key)
+        oval = policy_data.get(v_key) or ""
+        vals = [x.strip() for x in re.split(r"[,，;\s]+", oval) if x.strip()]
+        if otype == "env":
+            touched_envs.update(vals)
+        elif otype == "host":
+            for v in vals:
+                if v in host_env_map:
+                    touched_envs.add(host_env_map[v])
+        elif otype == "tag":
+            for h in hosts:
+                if any(t in h.get("tags", []) for t in vals):
+                    touched_envs.add(h["env_code"])
+    disallowed = sorted(e for e in touched_envs if e not in allowed)
+    if disallowed:
+        raise HTTPException(status_code=403, detail=f"当前账号无权操作涉及环境 {', '.join(disallowed)} 的策略")
+
+
 def _scheduler_loop():
+    last_cleanup_date = ""
     while True:
         try:
             settings = db.get_all_settings()
             now_ts = int(time.time())
+            now = datetime.now()
+            today = now.strftime("%Y-%m-%d")
+
+            # 0. Daily DB retention cleanup
+            if last_cleanup_date != today and now.hour == 4:
+                last_cleanup_date = today
+                db.cleanup_old_records()
+
             # 1. Daily reconcile
             if settings.get("schedule_enabled", "false").lower() == "true":
-                now = datetime.now()
-                today = now.strftime("%Y-%m-%d")
                 if (
                     now.hour == int(settings.get("schedule_hour", "3"))
                     and now.minute == int(settings.get("schedule_minute", "0"))
                     and settings.get("last_schedule_date") != today
                 ):
                     db.set_settings({"last_schedule_date": today})
-                    if db.list_hosts():
+                    if db.list_hosts() and not db.has_running_task("reconcile"):
                         runner.start_task("reconcile", target="all", triggered_by="schedule")
 
             # 2. Periodic read-only audit (collect DROP logs, hit counters & drift)
@@ -96,18 +155,11 @@ def _scheduler_loop():
                 last_audit = int(settings.get("last_audit_ts", "0") or 0)
                 if now_ts - last_audit >= interval_min * 60:
                     db.set_settings({"last_audit_ts": str(now_ts)})
-                    if db.list_hosts():
+                    if db.list_hosts() and not db.has_running_task("audit"):
                         runner.start_task("audit", target="all", triggered_by="auto-audit")
         except Exception:
             pass
         time.sleep(25)
-
-
-@app.on_event("startup")
-def on_startup():
-    db.init_db()
-    db.cleanup_stale_running_tasks()
-    threading.Thread(target=_scheduler_loop, daemon=True).start()
 
 
 # --- Schemas ---
@@ -214,6 +266,7 @@ class SettingsReq(BaseModel):
     audit_interval_enabled: Optional[bool] = None
     audit_interval_minutes: Optional[int] = None
     probe_ports: Optional[str] = None
+    probe_active_scan: Optional[bool] = None
 
 
 class PromoteLinksReq(BaseModel):
@@ -355,9 +408,31 @@ def api_list_envs(user: Dict[str, Any] = Depends(require_auth)):
     return {"items": items}
 
 
+def _validate_cidrs(cidrs: List[str], *, forbid_all_zero: bool = False, require_non_empty: bool = False, label: str = "地址簿") -> List[str]:
+    clean = [c.strip() for c in (cidrs or []) if c and c.strip()]
+    if require_non_empty and not clean:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{label} 不能为空，请至少填写一个真实管理网段或管理机 IP（如 192.168.1.10/32、10.0.0.0/8）",
+        )
+    for c in clean:
+        try:
+            net = ipaddress.ip_network(c, strict=False)
+        except ValueError:
+            raise HTTPException(status_code=400, detail=f"{label} 包含非法网段/IP 格式：{c}")
+        if forbid_all_zero and net.prefixlen == 0:
+            raise HTTPException(
+                status_code=400,
+                detail="mgmt_net 禁止填写 0.0.0.0/0 或 ::/0（避免 SSH 对全网开放）。请改为真实管理网段，如管理机 IP/32，或内网私网段（10.0.0.0/8、172.16.0.0/12、192.168.0.0/16）",
+            )
+    return clean
+
+
 @app.post("/api/environments")
 def api_upsert_env(req: EnvReq, user: Dict[str, Any] = Depends(require_roles("admin", "operator"))):
-    db.upsert_environment(req.code, req.name, req.color, req.cidrs, req.intra_allow_all, req.description)
+    _assert_env_allowed(user, req.code.strip())
+    clean_cidrs = _validate_cidrs(req.cidrs, label=f"环境 {req.code}")
+    db.upsert_environment(req.code, req.name, req.color, clean_cidrs, req.intra_allow_all, req.description)
     db.add_audit_log(user["username"], user["role"], "upsert_env", "environment", req.code, f"保存环境 {req.name}", after_obj=req.model_dump())
     return {"ok": True}
 
@@ -381,6 +456,7 @@ def api_list_hosts(user: Dict[str, Any] = Depends(require_auth)):
 
 @app.post("/api/hosts")
 def api_create_host(req: HostReq, user: Dict[str, Any] = Depends(require_roles("admin", "operator"))):
+    _assert_env_allowed(user, req.env_code.strip())
     if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", req.name.strip()):
         raise HTTPException(
             status_code=400,
@@ -405,6 +481,8 @@ def api_update_host(host_id: int, req: HostReq, user: Dict[str, Any] = Depends(r
     before = db.get_host(host_id)
     if not before:
         raise HTTPException(status_code=404, detail="主机不存在")
+    _assert_env_allowed(user, before["env_code"])
+    _assert_env_allowed(user, req.env_code.strip())
     try:
         db.upsert_host(req.model_dump(), host_id=host_id)
         safe_after = {k: v for k, v in req.model_dump().items() if k != "secret"}
@@ -447,6 +525,20 @@ def api_hosts_export(include_secret: bool = False, user: Dict[str, Any] = Depend
 
 @app.post("/api/hosts/import")
 def api_hosts_import(req: BatchImportReq, user: Dict[str, Any] = Depends(require_roles("admin", "operator"))):
+    allowed = user.get("allowed_envs") or ["*"]
+    if "*" not in allowed:
+        existing_host_envs = {h["name"]: h["env_code"] for h in db.list_hosts(include_secret=False)}
+        text = req.csv_text.lstrip("\ufeff").strip()
+        rows = list(csv.reader(io.StringIO(text))) if text else []
+        start_idx = 1 if rows and rows[0] and rows[0][0].strip().lower() in ("name", "hostname", "主机名", "主机名称", "名称") else 0
+        for cols in rows[start_idx:]:
+            if not cols or all(not c.strip() for c in cols):
+                continue
+            hname = cols[0].strip() if cols else ""
+            env_code = (cols[6].strip() if len(cols) > 6 and cols[6].strip() else "prod")
+            _assert_env_allowed(user, env_code)
+            if req.overwrite and hname in existing_host_envs:
+                _assert_env_allowed(user, existing_host_envs[hname])
     res = db.batch_import_hosts_csv(req.csv_text, overwrite=req.overwrite)
     db.add_audit_log(user["username"], user["role"], "import_hosts", "host", "csv", f"批量导入: 新增{res['created']} 更新{res['updated']} 跳过{res['skipped']}")
     return res
@@ -465,6 +557,8 @@ def api_analyze_policies(_: Dict[str, Any] = Depends(require_auth)):
 
 @app.post("/api/policies/reorder")
 def api_reorder_policies(req: ReorderReq, user: Dict[str, Any] = Depends(require_roles("admin", "operator"))):
+    if "*" not in (user.get("allowed_envs") or ["*"]):
+        raise HTTPException(status_code=403, detail="仅拥有全环境权限的账号可调整全局策略优先级顺序")
     db.reorder_policies(req.ordered_ids)
     db.add_audit_log(user["username"], user["role"], "reorder_policies", "policy", "batch", f"调整策略优先级顺序 ({len(req.ordered_ids)} 条)")
     return {"ok": True}
@@ -472,6 +566,7 @@ def api_reorder_policies(req: ReorderReq, user: Dict[str, Any] = Depends(require
 
 @app.post("/api/policies")
 def api_create_policy(req: PolicyReq, user: Dict[str, Any] = Depends(require_roles("admin", "operator"))):
+    _assert_policy_envs_allowed(user, req.model_dump())
     pid = db.upsert_policy(req.model_dump())
     db.add_audit_log(user["username"], user["role"], "create_policy", "policy", str(pid), f"新增策略 {req.name} ({req.action})", after_obj=req.model_dump())
     return {"id": pid}
@@ -480,6 +575,9 @@ def api_create_policy(req: PolicyReq, user: Dict[str, Any] = Depends(require_rol
 @app.put("/api/policies/{policy_id}")
 def api_update_policy(policy_id: int, req: PolicyReq, user: Dict[str, Any] = Depends(require_roles("admin", "operator"))):
     before = db.get_policy(policy_id)
+    if before:
+        _assert_policy_envs_allowed(user, before)
+    _assert_policy_envs_allowed(user, req.model_dump())
     db.upsert_policy(req.model_dump(), policy_id=policy_id)
     db.add_audit_log(user["username"], user["role"], "update_policy", "policy", str(policy_id), f"修改策略 {req.name}", before_obj=before, after_obj=req.model_dump())
     return {"ok": True}
@@ -488,6 +586,8 @@ def api_update_policy(policy_id: int, req: PolicyReq, user: Dict[str, Any] = Dep
 @app.delete("/api/policies/{policy_id}")
 def api_delete_policy(policy_id: int, user: Dict[str, Any] = Depends(require_roles("admin", "operator"))):
     before = db.get_policy(policy_id)
+    if before:
+        _assert_policy_envs_allowed(user, before)
     db.delete_policy(policy_id)
     db.add_audit_log(user["username"], user["role"], "delete_policy", "policy", str(policy_id), f"删除策略 {before['name'] if before else policy_id}", before_obj=before)
     return {"ok": True}
@@ -577,14 +677,17 @@ def api_list_changes(_: Dict[str, Any] = Depends(require_auth)):
 @app.post("/api/changes")
 def api_create_change(req: ChangeReq, user: Dict[str, Any] = Depends(require_roles("admin", "operator"))):
     snaps = db.list_snapshots(1)
+    current_state = db.export_config_state()
     if snaps:
         last_snap = db.get_snapshot(snaps[0]["id"])
-        diff_summary = db.diff_states(last_snap["data"], db.export_config_state()) if last_snap else {}
+        diff_summary = db.diff_states(last_snap["data"], current_state) if last_snap else {}
     else:
-        diff_summary = {"added": db.list_policies(), "removed": [], "modified": []}
-    cid = db.create_change_request(req.title, req.description, req.target, user["username"], diff_summary)
-    db.add_audit_log(user["username"], user["role"], "submit_change", "change", str(cid), f"提交变更申请：{req.title}")
-    return {"id": cid}
+        diff_summary = {"added": db.list_policies(), "removed": [], "modified": [], "zones_changed": [], "envs_changed": [], "default_policy_changed": None}
+    # Freeze the exact submitted config state as a snapshot to prevent TOCTOU drift before apply
+    snap_id = db.create_snapshot(f"变更单提交快照：{req.title}", user["username"], summary=f"目标: {req.target}")
+    cid = db.create_change_request(req.title, req.description, req.target, user["username"], diff_summary, snapshot_id=snap_id)
+    db.add_audit_log(user["username"], user["role"], "submit_change", "change", str(cid), f"提交变更申请：{req.title}（绑定快照 #{snap_id}）")
+    return {"id": cid, "snapshot_id": snap_id}
 
 
 @app.post("/api/changes/{cr_id}/approve")
@@ -614,6 +717,17 @@ def api_apply_change(cr_id: int, user: Dict[str, Any] = Depends(require_roles("a
     cr = db.get_change_request(cr_id)
     if not cr or cr["status"] != "approved":
         raise HTTPException(status_code=400, detail="请先审批通过后再下发执行")
+    snap_id = cr.get("snapshot_id")
+    if snap_id:
+        snap = db.get_snapshot(int(snap_id))
+        if snap:
+            approved_fp = db.config_state_fingerprint(snap["data"])
+            current_fp = db.config_state_fingerprint(db.export_config_state())
+            if approved_fp != current_fp:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"当前配置草稿已相对变更单提交时（快照 #{snap_id}）发生修改！为保证审批一致性，请先回滚至快照 #{snap_id}，或重新提交变更单。",
+                )
     db.create_snapshot(f"变更 #{cr_id} 下发快照：{cr['title']}", user["username"])
     tid = runner.start_task("apply", target=cr["target"], triggered_by=f"change:{cr_id}")
     db.update_change_status(cr_id, "applied", applied_task_id=tid)
@@ -629,8 +743,16 @@ def api_list_zones(_: Dict[str, Any] = Depends(require_auth)):
 
 @app.post("/api/zones")
 def api_upsert_zone(req: ZoneReq, user: Dict[str, Any] = Depends(require_roles("admin", "operator"))):
-    db.upsert_zone(req.name, req.label, req.cidrs, req.description)
-    db.add_audit_log(user["username"], user["role"], "upsert_zone", "zone", req.name, f"保存外部地址簿 {req.name}", after_obj=req.model_dump())
+    zname = req.name.strip()
+    is_mgmt = zname == "mgmt_net"
+    clean_cidrs = _validate_cidrs(
+        req.cidrs,
+        forbid_all_zero=is_mgmt,
+        require_non_empty=is_mgmt,
+        label=f"地址簿 {zname}",
+    )
+    db.upsert_zone(zname, req.label, clean_cidrs, req.description)
+    db.add_audit_log(user["username"], user["role"], "upsert_zone", "zone", zname, f"保存外部地址簿 {zname}", after_obj=req.model_dump())
     return {"ok": True}
 
 
@@ -644,16 +766,12 @@ def api_delete_zone(name: str, user: Dict[str, Any] = Depends(require_roles("adm
 
 
 @app.get("/api/my-ip")
-def api_my_ip(_: Dict[str, Any] = Depends(require_auth)):
-    for url in ("https://ifconfig.me/ip", "https://api.ipify.org"):
-        try:
-            with urllib.request.urlopen(url, timeout=4) as r:
-                ip = r.read().decode().strip()
-                if ip:
-                    return {"ip": ip}
-        except Exception:
-            continue
-    return {"ip": ""}
+def api_my_ip(request: Request, _: Dict[str, Any] = Depends(require_auth)):
+    xff = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    client_ip = xff or (request.client.host if request.client else "")
+    if client_ip and client_ip not in ("127.0.0.1", "::1", "localhost"):
+        return {"ip": client_ip}
+    return {"ip": client_ip or ""}
 
 
 # --- Tasks & Block IP ---
@@ -678,9 +796,13 @@ def api_run_task(req: RunTaskReq, user: Dict[str, Any] = Depends(require_auth)):
         for h in all_hosts:
             if h["name"] in target_names and not _env_allowed(user, h["env_code"]):
                 raise HTTPException(status_code=403, detail=f"当前账号无权操作环境 {h['env_code']} 的主机 {h['name']}")
-    # Production approval gate
+    # Production approval gate (admin can directly apply/reconcile without approval)
     settings = db.get_all_settings()
-    if req.action in ("apply", "reconcile") and settings.get("require_approval_prod", "false").lower() == "true":
+    if (
+        user["role"] != "admin"
+        and req.action in ("apply", "reconcile")
+        and settings.get("require_approval_prod", "false").lower() == "true"
+    ):
         hits_prod = (
             req.target == "all"
             or req.target == "env:prod"
@@ -689,7 +811,7 @@ def api_run_task(req: RunTaskReq, user: Dict[str, Any] = Depends(require_auth)):
         if hits_prod:
             raise HTTPException(
                 status_code=403,
-                detail="已开启「生产环境强制审批」，请到「变更审批与快照」提交变更单，审批通过后再由变更单下发。",
+                detail="已开启「生产环境强制审批」，普通运维人员请到「变更审批与快照」提交变更单，审批通过后再由管理员下发（管理员可直接下发）。",
             )
     try:
         if req.action == "apply":
@@ -825,7 +947,11 @@ def api_update_settings(req: SettingsReq, user: Dict[str, Any] = Depends(require
     if req.schedule_hour is not None: updates["schedule_hour"] = str(req.schedule_hour)
     if req.schedule_minute is not None: updates["schedule_minute"] = str(req.schedule_minute)
     if req.alert_enabled is not None: updates["alert_enabled"] = "true" if req.alert_enabled else "false"
-    if req.alert_webhook_url is not None: updates["alert_webhook_url"] = req.alert_webhook_url.strip()
+    if req.alert_webhook_url is not None:
+        wurl = req.alert_webhook_url.strip()
+        if wurl and not wurl.lower().startswith(("http://", "https://")):
+            raise HTTPException(status_code=400, detail="告警 Webhook URL 必须以 http:// 或 https:// 开头")
+        updates["alert_webhook_url"] = wurl
     if req.require_approval_prod is not None: updates["require_approval_prod"] = "true" if req.require_approval_prod else "false"
     if req.forbid_self_approve is not None: updates["forbid_self_approve"] = "true" if req.forbid_self_approve else "false"
     if req.ssh_host_key_checking is not None: updates["ssh_host_key_checking"] = "true" if req.ssh_host_key_checking else "false"
@@ -840,6 +966,8 @@ def api_update_settings(req: SettingsReq, user: Dict[str, Any] = Depends(require
         if not cleaned:
             raise HTTPException(status_code=400, detail="探测端口列表不能为空，请填写 1–65535 的合法端口（逗号分隔）")
         updates["probe_ports"] = ",".join(map(str, cleaned))
+    if req.probe_active_scan is not None:
+        updates["probe_active_scan"] = "true" if req.probe_active_scan else "false"
     db.set_settings(updates)
     db.add_audit_log(user["username"], user["role"], "update_settings", "settings", "global", "更新系统/告警/定时设置", after_obj=updates)
     return {"ok": True}

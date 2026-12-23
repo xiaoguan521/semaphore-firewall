@@ -9,6 +9,7 @@
     probe_targets: []
     probe_ports: [22, 80, 443, 3306, 5432, 6379, 5672, 8080, 8443, 9000, 9092, 9100, 9200, 6443, 2379]
     probe_timeout: 0.4
+    probe_active_scan: true
   tasks:
     - name: 执行轻量只读 Python 探测脚本（兼容 Python 3.6+/3.7 麒麟 V10）
       ansible.builtin.command:
@@ -16,11 +17,12 @@
           - python3
           - -c
           - |
-            import json, socket, subprocess, sys
+            import base64, concurrent.futures, json, socket, subprocess, sys
             host = sys.argv[1]
             targets = json.loads(sys.argv[2])
             ports = json.loads(sys.argv[3])
             timeout = float(sys.argv[4])
+            active_scan = str(sys.argv[5]).lower() == "true" if len(sys.argv) > 5 else True
 
             target_ips = {t["ip"]: t["name"] for t in targets if t["name"] != host}
             port_set = {int(p) for p in ports}
@@ -64,33 +66,47 @@
             except Exception:
                 pass
 
-            # 3. 轻量主动探测其他主机常用端口
-            reachable_peers = []
-            for t in targets:
-                if t["name"] == host:
-                    continue
-                tip = t["ip"]
-                for p in ports:
-                    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                    s.settimeout(timeout)
-                    try:
-                        if s.connect_ex((tip, int(p))) == 0:
-                            reachable_peers.append({"dst": t["name"], "proto": "tcp", "port": int(p)})
-                    except Exception:
-                        pass
-                    finally:
-                        s.close()
+            # 3. 轻量并发主动探测其他主机常用端口（线程池并发，避免 45 台串行耗时过长）
+            probe_tasks = [
+                (t["name"], t["ip"], int(p))
+                for t in targets
+                if t["name"] != host
+                for p in ports
+            ]
 
-            print("__FW_PROBE__:" + json.dumps({
+            def _probe_one(item):
+                tname, tip, pnum = item
+                family = socket.AF_INET6 if ":" in tip else socket.AF_INET
+                s = socket.socket(family, socket.SOCK_STREAM)
+                s.settimeout(timeout)
+                try:
+                    if s.connect_ex((tip, pnum)) == 0:
+                        return {"dst": tname, "proto": "tcp", "port": pnum}
+                except Exception:
+                    pass
+                finally:
+                    s.close()
+                return None
+
+            reachable_peers = []
+            if active_scan and probe_tasks:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=20) as ex:
+                    for res in ex.map(_probe_one, probe_tasks):
+                        if res:
+                            reachable_peers.append(res)
+
+            payload = json.dumps({
                 "host": host,
                 "listening": listening,
                 "active_peers": active_peers,
                 "reachable_peers": reachable_peers,
-            }, ensure_ascii=False))
+            }, ensure_ascii=False).encode("utf-8")
+            print("__FW_PROBE_B64__:" + base64.b64encode(payload).decode("ascii"))
           - "{{ inventory_hostname }}"
           - "{{ probe_targets | to_json }}"
           - "{{ probe_ports | to_json }}"
           - "{{ probe_timeout }}"
+          - "{{ probe_active_scan | bool | lower }}"
       register: probe_res
       changed_when: false
       failed_when: false

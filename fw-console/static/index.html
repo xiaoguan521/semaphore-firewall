@@ -837,8 +837,12 @@
           <label>自定义探测端口列表（点击下方标签可切换选中/取消，也可手动输入逗号分隔）</label>
           <div style="display:flex; gap:8px; align-items:center;">
             <input type="text" id="probe-ports-input" placeholder="22,80,443,3306,5432,6379..." style="flex:1;" oninput="renderProbePortChips()" />
-            <button type="button" class="btn btn-primary btn-sm" onclick="saveProbePorts()">保存端口</button>
+            <button type="button" class="btn btn-primary btn-sm" onclick="saveProbePorts()">保存探测配置</button>
           </div>
+          <label style="display:flex; align-items:center; gap:6px; margin-top:8px; font-weight:normal; cursor:pointer;">
+            <input type="checkbox" id="probe-active-scan" checked />
+            <span>启用主动 TCP 端口探测（取消勾选则仅做 <code>ss</code> 零发包被动采集，适合对扫描敏感的生产内网）</span>
+          </label>
           <div id="probe-port-chips" class="chips" style="margin-top:8px;"></div>
         </div>
       </div>
@@ -865,6 +869,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=20261223m"></script>
+  <script src="/static/app.js?v=20261223n"></script>
 </body>
 </html>

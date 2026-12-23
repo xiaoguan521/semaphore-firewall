@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import yaml
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, InvalidToken
 
 DATA_DIR = Path(os.environ.get("FW_DATA_DIR", "/app/data"))
 DB_PATH = DATA_DIR / "fw_console.db"
@@ -35,7 +35,10 @@ def encrypt_secret(value: str) -> str:
 def decrypt_secret(token: str) -> str:
     if not token:
         return ""
-    return _get_fernet().decrypt(token.encode("utf-8")).decode("utf-8")
+    try:
+        return _get_fernet().decrypt(token.encode("utf-8")).decode("utf-8")
+    except InvalidToken:
+        raise ValueError("密钥不匹配，无法解密主机凭据，请检查 .env 中的 SEMAPHORE_ACCESS_KEY_ENCRYPTION / FW_SECRET_KEY")
 
 
 def hash_password(password: str) -> str:
@@ -239,6 +242,14 @@ def init_db():
                 discovered_at INTEGER NOT NULL,
                 UNIQUE(src_host, dst_host, proto, port)
             );
+
+            CREATE TABLE IF NOT EXISTS policy_host_hits (
+                policy_id INTEGER NOT NULL,
+                host_name TEXT NOT NULL,
+                hit_count INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (policy_id, host_name)
+            );
             """
         )
 
@@ -256,6 +267,7 @@ def init_db():
             ("drop_logs", "log_hash", "TEXT NOT NULL DEFAULT ''"),
             ("tasks", "summary", "TEXT NOT NULL DEFAULT ''"),
             ("hosts", "applied_cfg_sha", "TEXT NOT NULL DEFAULT ''"),
+            ("change_requests", "snapshot_id", "INTEGER"),
         ]
         for tbl, col, ddl in migrations:
             if not _column_exists(conn, tbl, col):
@@ -295,6 +307,7 @@ def _seed_defaults(conn: sqlite3.Connection):
         "audit_interval_minutes": "15",
         "last_audit_ts": "0",
         "probe_ports": "22,80,443,3306,5432,6379,5672,8080,8443,9000,9092,9100,9200,6443,2379",
+        "probe_active_scan": "true",
     }
     for k, v in default_settings.items():
         conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)", (k, v))
@@ -757,7 +770,10 @@ def export_hosts_csv(include_secret: bool = False) -> str:
 
 def delete_host(host_id: int):
     with get_conn() as conn:
+        row = conn.execute("SELECT name FROM hosts WHERE id=?", (host_id,)).fetchone()
         conn.execute("DELETE FROM hosts WHERE id=?", (host_id,))
+        if row:
+            conn.execute("DELETE FROM policy_host_hits WHERE host_name=?", (row["name"],))
 
 
 # --- Policies ---
@@ -860,9 +876,41 @@ def update_policy_hits(hits_by_id: Dict[int, int]):
             )
 
 
+def update_policy_host_hits(hits_by_host: Dict[str, Dict[int, int]]):
+    """Update per-host hit counters and re-aggregate total hit_count per policy.
+    Partial/single-host audits only refresh that host's slice without clobbering other hosts.
+    """
+    if not hits_by_host:
+        return
+    now = int(time.time())
+    with get_conn() as conn:
+        for hname, pid_map in hits_by_host.items():
+            conn.execute("DELETE FROM policy_host_hits WHERE host_name=?", (hname,))
+            for pid, cnt in pid_map.items():
+                conn.execute(
+                    """
+                    INSERT INTO policy_host_hits(policy_id, host_name, hit_count, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (int(pid), hname, int(cnt), now),
+                )
+        rows = conn.execute(
+            "SELECT policy_id, SUM(hit_count) AS total_hits FROM policy_host_hits GROUP BY policy_id"
+        ).fetchall()
+        totals = {int(r["policy_id"]): int(r["total_hits"]) for r in rows}
+        all_pids = [int(r["id"]) for r in conn.execute("SELECT id FROM policies").fetchall()]
+        for pid in all_pids:
+            total = totals.get(pid, 0)
+            if total > 0:
+                conn.execute("UPDATE policies SET hit_count=?, last_hit_at=? WHERE id=?", (total, now, pid))
+            else:
+                conn.execute("UPDATE policies SET hit_count=0 WHERE id=?", (pid,))
+
+
 def delete_policy(policy_id: int):
     with get_conn() as conn:
         conn.execute("DELETE FROM policies WHERE id=?", (policy_id,))
+        conn.execute("DELETE FROM policy_host_hits WHERE policy_id=?", (policy_id,))
 
 
 # --- Zones ---
@@ -970,6 +1018,30 @@ def restore_snapshot(snapshot_id: int):
                     p.get("description", ""), p.get("created_at", now), now,
                 ),
             )
+        # Restore environments (upsert snapshot envs so intra_allow_all & cidrs are restored)
+        for e in data.get("environments", []):
+            conn.execute(
+                """
+                INSERT INTO environments(code, name, color, cidrs_json, intra_allow_all, description, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(code) DO UPDATE SET
+                    name=excluded.name, color=excluded.color, cidrs_json=excluded.cidrs_json,
+                    intra_allow_all=excluded.intra_allow_all, description=excluded.description,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    e["code"], e.get("name", e["code"]), e.get("color", "#165dff"),
+                    json.dumps(e.get("cidrs", []), ensure_ascii=False),
+                    1 if e.get("intra_allow_all", True) else 0, e.get("description", ""), now,
+                ),
+            )
+        # Restore zones (upsert snapshot zones and remove non-mgmt_net zones added after snapshot)
+        snap_zone_names = {z["name"] for z in data.get("zones", [])}
+        if snap_zone_names:
+            existing_zones = [r["name"] for r in conn.execute("SELECT name FROM zones").fetchall()]
+            for zn in existing_zones:
+                if zn != "mgmt_net" and zn not in snap_zone_names:
+                    conn.execute("DELETE FROM zones WHERE name=?", (zn,))
         for z in data.get("zones", []):
             conn.execute(
                 """
@@ -1001,19 +1073,83 @@ def diff_states(old_state: Dict[str, Any], new_state: Dict[str, Any]) -> Dict[st
                 changes[ck] = {"before": old_p[k].get(ck), "after": new_p[k].get(ck)}
         if changes:
             modified.append({"id": new_p[k]["id"], "name": new_p[k]["name"], "changes": changes})
-    return {"added": added, "removed": removed, "modified": modified}
+
+    # Zones diff
+    old_z = {z["name"]: z.get("cidrs", []) for z in old_state.get("zones", [])}
+    new_z = {z["name"]: z.get("cidrs", []) for z in new_state.get("zones", [])}
+    zones_changed = []
+    for zn in sorted(set(old_z) | set(new_z)):
+        if old_z.get(zn) != new_z.get(zn):
+            zones_changed.append({"name": zn, "before": old_z.get(zn), "after": new_z.get(zn)})
+
+    # Environments diff
+    old_e = {e["code"]: {"cidrs": e.get("cidrs", []), "intra_allow_all": bool(e.get("intra_allow_all", True))} for e in old_state.get("environments", [])}
+    new_e = {e["code"]: {"cidrs": e.get("cidrs", []), "intra_allow_all": bool(e.get("intra_allow_all", True))} for e in new_state.get("environments", [])}
+    envs_changed = []
+    for ec in sorted(set(old_e) | set(new_e)):
+        if old_e.get(ec) != new_e.get(ec):
+            envs_changed.append({"code": ec, "before": old_e.get(ec), "after": new_e.get(ec)})
+
+    # Default policy diff
+    old_dp = old_state.get("fw_default_policy", "accept")
+    new_dp = new_state.get("fw_default_policy", "accept")
+    default_policy_changed = {"before": old_dp, "after": new_dp} if old_dp != new_dp else None
+
+    return {
+        "added": added,
+        "removed": removed,
+        "modified": modified,
+        "zones_changed": zones_changed,
+        "envs_changed": envs_changed,
+        "default_policy_changed": default_policy_changed,
+    }
+
+
+def config_state_fingerprint(state: Dict[str, Any]) -> str:
+    """Stable SHA256 fingerprint of firewall-effective configuration (ignores hit_count / timestamps)."""
+    norm = {
+        "fw_default_policy": state.get("fw_default_policy", "accept"),
+        "environments": [
+            {"code": e["code"], "cidrs": sorted(e.get("cidrs", [])), "intra_allow_all": bool(e.get("intra_allow_all", True))}
+            for e in sorted(state.get("environments", []), key=lambda x: x["code"])
+        ],
+        "zones": [
+            {"name": z["name"], "cidrs": sorted(z.get("cidrs", []))}
+            for z in sorted(state.get("zones", []), key=lambda x: x["name"])
+        ],
+        "policies": [
+            {
+                "id": p.get("id"), "priority": p.get("priority", 100), "action": p.get("action", "allow"),
+                "name": p.get("name"), "direction": p.get("direction", "oneway"),
+                "src_type": p.get("src_type"), "src_value": p.get("src_value", ""),
+                "dst_type": p.get("dst_type"), "dst_value": p.get("dst_value", ""),
+                "same_env_only": bool(p.get("same_env_only")), "proto": p.get("proto", "tcp"),
+                "ports": p.get("ports", []), "enabled": bool(p.get("enabled", True)),
+            }
+            for p in sorted(state.get("policies", []), key=lambda x: (x.get("priority", 100), x.get("id", 0)))
+        ],
+    }
+    raw = json.dumps(norm, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 # --- Change Requests (Approval Workflow) ---
-def create_change_request(title: str, description: str, target: str, created_by: str, diff_summary: Dict[str, Any]) -> int:
+def create_change_request(
+    title: str,
+    description: str,
+    target: str,
+    created_by: str,
+    diff_summary: Dict[str, Any],
+    snapshot_id: Optional[int] = None,
+) -> int:
     now = int(time.time())
     with get_conn() as conn:
         cur = conn.execute(
             """
-            INSERT INTO change_requests(title, description, target, status, created_by, diff_summary_json, created_at)
-            VALUES (?, ?, ?, 'pending', ?, ?, ?)
+            INSERT INTO change_requests(title, description, target, status, created_by, diff_summary_json, snapshot_id, created_at)
+            VALUES (?, ?, ?, 'pending', ?, ?, ?, ?)
             """,
-            (title, description, target, created_by, json.dumps(diff_summary, ensure_ascii=False), now),
+            (title, description, target, created_by, json.dumps(diff_summary, ensure_ascii=False), snapshot_id, now),
         )
         return cur.lastrowid
 
@@ -1133,6 +1269,79 @@ def cleanup_stale_running_tasks() -> int:
             (now,),
         )
         return cur.rowcount
+
+
+def has_running_task(action: Optional[str] = None) -> bool:
+    with get_conn() as conn:
+        if action:
+            cnt = conn.execute("SELECT COUNT(*) FROM tasks WHERE status='running' AND action=?", (action,)).fetchone()[0]
+        else:
+            cnt = conn.execute("SELECT COUNT(*) FROM tasks WHERE status='running'").fetchone()[0]
+    return cnt > 0
+
+
+def cleanup_old_records(keep_tasks: int = 300, log_days: int = 30):
+    cutoff = int(time.time()) - log_days * 86400
+    with get_conn() as conn:
+        conn.execute("DELETE FROM drop_logs WHERE created_at < ?", (cutoff,))
+        conn.execute("DELETE FROM audit_logs WHERE created_at < ?", (cutoff,))
+        conn.execute(
+            """
+            DELETE FROM tasks WHERE status != 'running' AND id NOT IN (
+                SELECT id FROM tasks ORDER BY id DESC LIMIT ?
+            )
+            """,
+            (keep_tasks,),
+        )
+
+
+def get_active_blocked_entries(host_name: Optional[str] = None, host_env: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Return unexpired block_history rows applicable to host_name/host_env,
+    excluding entries flushed by a newer successful apply/reconcile/remove on that host.
+    """
+    now = int(time.time())
+
+    def _target_matches(tgt: str) -> bool:
+        tgt = (tgt or "all").strip()
+        if host_name is None or tgt == "all":
+            return True
+        if host_env and tgt == f"env:{host_env}":
+            return True
+        return host_name in {x.strip() for x in tgt.split(",") if x.strip()}
+
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT b.* FROM block_history b
+            LEFT JOIN tasks t ON b.task_id = t.id
+            WHERE b.expires_at > ? AND (t.status IS NULL OR t.status = 'success')
+            ORDER BY b.id DESC
+            """,
+            (now,),
+        ).fetchall()
+        reload_tasks = conn.execute(
+            """
+            SELECT target, COALESCE(finished_at, created_at) AS ts FROM tasks
+            WHERE action IN ('apply', 'reconcile', 'remove') AND status = 'success'
+            ORDER BY id DESC LIMIT 100
+            """
+        ).fetchall()
+
+    last_flush_ts = 0
+    if host_name is not None:
+        for rt in reload_tasks:
+            if _target_matches(rt["target"]):
+                last_flush_ts = max(last_flush_ts, int(rt["ts"] or 0))
+
+    out = []
+    for r in rows:
+        d = dict(r)
+        if not _target_matches(d.get("target") or "all"):
+            continue
+        if last_flush_ts and int(d.get("created_at") or 0) <= last_flush_ts:
+            continue
+        out.append(d)
+    return out
 
 
 def list_tasks(limit: int = 50) -> List[Dict[str, Any]]:

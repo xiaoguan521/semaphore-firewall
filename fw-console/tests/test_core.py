@@ -1,0 +1,270 @@
+import base64
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+# Isolate test DB in a temporary directory before importing db/runner/app
+_TMP_DATA_DIR = tempfile.mkdtemp(prefix="fw-test-data-")
+os.environ["FW_DATA_DIR"] = _TMP_DATA_DIR
+os.environ["FW_ANSIBLE_DIR"] = str(Path(__file__).resolve().parents[2] / "ansible-firewall")
+os.environ["FW_SECRET_KEY"] = "unit-test-secret-key-32-bytes-ok"
+os.environ["SEMAPHORE_ADMIN"] = "admin"
+os.environ["SEMAPHORE_ADMIN_PASSWORD"] = "admin123456"
+
+FW_CONSOLE_DIR = str(Path(__file__).resolve().parents[1])
+if FW_CONSOLE_DIR not in sys.path:
+    sys.path.insert(0, FW_CONSOLE_DIR)
+
+import db  # noqa: E402
+import runner  # noqa: E402
+import app as app_mod  # noqa: E402
+from fastapi import HTTPException  # noqa: E402
+
+
+class TestFirewallConsoleCore(unittest.TestCase):
+    def setUp(self):
+        # Fresh DB per test
+        if db.DB_PATH.exists():
+            db.DB_PATH.unlink()
+        for suffix in ("-wal", "-shm"):
+            p = Path(str(db.DB_PATH) + suffix)
+            if p.exists():
+                p.unlink()
+        db.init_db()
+        db.upsert_environment("prod", "生产", "#dc2626", ["10.10.0.0/16"], True, "")
+        db.upsert_environment("test", "测试", "#2563eb", ["10.30.0.0/16"], True, "")
+        db.upsert_zone("mgmt_net", "管理网段", ["192.168.100.0/24"], "")
+        db.upsert_host({"name": "prod-web-01", "ip": "10.10.1.11", "ssh_port": 22, "env_code": "prod", "tags": ["web"], "secret": "p1"})
+        db.upsert_host({"name": "prod-db-01", "ip": "10.10.1.21", "ssh_port": 22, "env_code": "prod", "tags": ["db"], "secret": "p2"})
+        db.upsert_host({"name": "test-app-01", "ip": "10.30.1.11", "ssh_port": 22, "env_code": "test", "tags": ["web"], "secret": "p3"})
+
+    def test_trace_packet_port_range_and_env_cidr_and_blocklist(self):
+        db.set_settings({"fw_default_policy": "drop"})
+        # Add policy with port range 8000-8080 from env prod to host prod-db-01
+        db.upsert_policy({
+            "priority": 10, "action": "allow", "name": "range-allow",
+            "direction": "oneway", "src_type": "env", "src_value": "prod",
+            "dst_type": "host", "dst_value": "prod-db-01",
+            "proto": "tcp", "ports": ["8000-8080"], "enabled": True,
+        })
+        # Port inside range from an unregistered IP inside prod CIDR (10.10.99.99)
+        r_in = runner.trace_packet("10.10.99.99", "10.10.1.21", "tcp", 8050)
+        self.assertEqual(r_in["verdict"], "ALLOW")
+
+        # Port outside range must NOT match the range rule (previously broken when isdigit() filtered ranges out!)
+        r_out = runner.trace_packet("10.10.99.99", "10.10.1.21", "tcp", 9999)
+        self.assertEqual(r_out["verdict"], "DEFAULT_DROP")
+
+        # Emergency blocklist overrides everything (including mgmt_net SSH)
+        tid = db.create_task("block_ip", "all", {"block_ip": "192.168.100.5", "block_hours": 1})
+        db.finish_task(tid, "success", "ok")
+        db.add_block_history("192.168.100.5", 1, "all", "test-block", tid)
+        r_blk = runner.trace_packet("192.168.100.5", "10.10.1.21", "tcp", 22)
+        self.assertEqual(r_blk["verdict"], "DENY")
+        self.assertEqual(r_blk["matched_rule"]["name"], "emergency-blocklist")
+
+    def test_analyze_policies_port_range_and_same_env_shadowing(self):
+        # Clear default policies
+        for p in db.list_policies():
+            db.delete_policy(p["id"])
+        db.upsert_policy({
+            "priority": 10, "action": "deny", "name": "broad-deny",
+            "direction": "oneway", "src_type": "tag", "src_value": "web",
+            "dst_type": "tag", "dst_value": "db", "same_env_only": False,
+            "proto": "tcp", "ports": ["3000-4000"], "enabled": True,
+        })
+        db.upsert_policy({
+            "priority": 20, "action": "allow", "name": "narrow-allow",
+            "direction": "oneway", "src_type": "tag", "src_value": "web",
+            "dst_type": "tag", "dst_value": "db", "same_env_only": True,
+            "proto": "tcp", "ports": [3306], "enabled": True,
+        })
+        analysis = runner.analyze_policies()
+        self.assertEqual(analysis["counts"]["conflict"], 1)
+
+    def test_per_host_audit_hits_and_base64_extraction(self):
+        pid = db.upsert_policy({
+            "priority": 10, "action": "allow", "name": "web-to-db",
+            "direction": "oneway", "src_type": "host", "src_value": "prod-web-01",
+            "dst_type": "host", "dst_value": "prod-db-01",
+            "proto": "tcp", "ports": [3306], "enabled": True,
+        })
+
+        def make_b64_audit(host, packets, drop_line=None):
+            payload = {
+                "host": host,
+                "table_rc": 0,
+                "table_lines": [
+                    "table inet fw_managed {",
+                    "  chain input {",
+                    f'    tcp dport {{ 3306 }} counter packets {packets} bytes 1000 accept comment "p{pid}-web_to_db"',
+                    "  }",
+                    "}",
+                ],
+                "fw_services": ["inactive", "inactive"],
+                "cfg_sha": "",
+                "drop_logs": [drop_line] if drop_line else [],
+                "listen": [],
+            }
+            b64 = base64.b64encode(json.dumps(payload).encode("utf-8")).decode("ascii")
+            return f'ok: [{host}] => {{"msg": ["__FW_AUDIT_B64__:{b64}"]}}\n'
+
+        # Audit host 1 with tricky '}' in drop_log that would break legacy non-greedy regex
+        out1 = make_b64_audit("prod-db-01", 10, 'kernel: fw_managed drop: SRC=1.2.3.4 DST=10.10.1.21 PROTO=TCP DPT=22 {weird}"')
+        runner._extract_audit_data(out1)
+        self.assertEqual(db.get_policy(pid)["hit_count"], 10)
+
+        # Audit host 2 independently -> should aggregate (10 + 5 = 15), NOT clobber host 1!
+        out2 = make_b64_audit("prod-web-01", 5)
+        runner._extract_audit_data(out2)
+        self.assertEqual(db.get_policy(pid)["hit_count"], 15)
+
+        # Re-audit host 1 with updated counter 12 -> total should be 12 + 5 = 17
+        out3 = make_b64_audit("prod-db-01", 12)
+        runner._extract_audit_data(out3)
+        self.assertEqual(db.get_policy(pid)["hit_count"], 17)
+
+    def test_snapshot_diff_and_restore_includes_zones_envs_and_default_policy(self):
+        snap_id = db.create_snapshot("baseline", "admin")
+        db.upsert_zone("mgmt_net", "管理网段", ["192.168.200.0/24"], "")
+        db.upsert_zone("temp_zone", "临时", ["1.1.1.1/32"], "")
+        db.upsert_environment("prod", "生产", "#dc2626", ["10.10.0.0/16"], False, "")
+        db.set_settings({"fw_default_policy": "drop"})
+
+        snap = db.get_snapshot(snap_id)
+        diff = db.diff_states(snap["data"], db.export_config_state())
+        self.assertTrue(any(z["name"] == "mgmt_net" for z in diff["zones_changed"]))
+        self.assertTrue(any(e["code"] == "prod" for e in diff["envs_changed"]))
+        self.assertEqual(diff["default_policy_changed"], {"before": "accept", "after": "drop"})
+
+        db.restore_snapshot(snap_id)
+        zones = {z["name"]: z["cidrs"] for z in db.list_zones()}
+        self.assertEqual(zones["mgmt_net"], ["192.168.100.0/24"])
+        self.assertNotIn("temp_zone", zones)
+        envs = {e["code"]: e for e in db.list_environments()}
+        self.assertTrue(envs["prod"]["intra_allow_all"])
+        self.assertEqual(db.get_all_settings()["fw_default_policy"], "accept")
+
+    def test_admin_bypasses_prod_approval_while_operator_is_gated(self):
+        db.set_settings({"require_approval_prod": "true"})
+        admin_user = {"username": "admin", "role": "admin", "allowed_envs": ["*"]}
+        op_user = {"username": "op1", "role": "operator", "allowed_envs": ["prod"]}
+
+        with patch.object(runner, "start_task", return_value=99) as mock_start:
+            # Admin can directly apply to prod without approval
+            res = app_mod.api_run_task(app_mod.RunTaskReq(action="apply", target="env:prod"), user=admin_user)
+            self.assertEqual(res["task_id"], 99)
+            mock_start.assert_called_once()
+
+            # Operator is blocked by require_approval_prod
+            with self.assertRaises(HTTPException) as ctx:
+                app_mod.api_run_task(app_mod.RunTaskReq(action="apply", target="env:prod"), user=op_user)
+            self.assertEqual(ctx.exception.status_code, 403)
+
+    def test_rbac_allowed_envs_blocks_cross_env_mutations(self):
+        test_op = {"username": "op_test", "role": "operator", "allowed_envs": ["test"]}
+        # Cannot create host in prod
+        with self.assertRaises(HTTPException) as ctx:
+            app_mod.api_create_host(app_mod.HostReq(name="prod-x", ip="10.10.1.99", env_code="prod"), user=test_op)
+        self.assertEqual(ctx.exception.status_code, 403)
+
+        # Cannot create policy touching prod
+        with self.assertRaises(HTTPException) as ctx:
+            app_mod.api_create_policy(
+                app_mod.PolicyReq(name="sneaky", src_type="env", src_value="test", dst_type="env", dst_value="prod"),
+                user=test_op,
+            )
+        self.assertEqual(ctx.exception.status_code, 403)
+
+        # Allowed to create host in test
+        res = app_mod.api_create_host(app_mod.HostReq(name="test-ok", ip="10.30.1.99", env_code="test"), user=test_op)
+        self.assertIn("id", res)
+
+    def test_change_request_detects_post_submit_drift(self):
+        admin_user = {"username": "admin", "role": "admin", "allowed_envs": ["*"]}
+        cr = app_mod.api_create_change(app_mod.ChangeReq(title="CR1", target="all"), user=admin_user)
+        app_mod.api_approve_change(cr["id"], app_mod.ReviewReq(review_note="ok"), user=admin_user)
+
+        # Mutate config after approval
+        db.upsert_zone("mgmt_net", "管理网段", ["10.0.0.1/32"], "")
+        with self.assertRaises(HTTPException) as ctx:
+            app_mod.api_apply_change(cr["id"], user=admin_user)
+        self.assertEqual(ctx.exception.status_code, 409)
+
+    def test_decrypt_secret_friendly_error_on_wrong_key(self):
+        enc = db.encrypt_secret("topsecret")
+        old_key = os.environ.get("FW_SECRET_KEY")
+        try:
+            os.environ["FW_SECRET_KEY"] = "completely-different-key"
+            with self.assertRaises(ValueError) as ctx:
+                db.decrypt_secret(enc)
+            self.assertIn("密钥不匹配", str(ctx.exception))
+        finally:
+            if old_key is not None:
+                os.environ["FW_SECRET_KEY"] = old_key
+
+    def test_analyze_policies_detects_disjoint_same_env_orphan(self):
+        for p in db.list_policies():
+            db.delete_policy(p["id"])
+        db.upsert_policy({
+            "priority": 10, "action": "allow", "name": "cross-but-same-env",
+            "direction": "oneway", "src_type": "env", "src_value": "prod",
+            "dst_type": "env", "dst_value": "test", "same_env_only": True,
+            "proto": "tcp", "ports": [80], "enabled": True,
+        })
+        analysis = runner.analyze_policies()
+        self.assertEqual(analysis["counts"]["orphan"], 1)
+        self.assertTrue(any("仅限同环境" in i["message"] for i in analysis["issues"]))
+
+    def test_probe_active_scan_setting_toggle(self):
+        admin_user = {"username": "admin", "role": "admin", "allowed_envs": ["*"]}
+        app_mod.api_update_settings(app_mod.SettingsReq(probe_active_scan=False), user=admin_user)
+        self.assertEqual(db.get_all_settings()["probe_active_scan"], "false")
+        app_mod.api_update_settings(app_mod.SettingsReq(probe_active_scan=True), user=admin_user)
+        self.assertEqual(db.get_all_settings()["probe_active_scan"], "true")
+
+    def test_mgmt_net_upfront_cidr_validation(self):
+        admin_user = {"username": "admin", "role": "admin", "allowed_envs": ["*"]}
+        for bad in (["0.0.0.0/0"], ["::/0"], [], ["not-an-ip"]):
+            with self.assertRaises(HTTPException) as ctx:
+                app_mod.api_upsert_zone(app_mod.ZoneReq(name="mgmt_net", label="管理网段", cidrs=bad), user=admin_user)
+            self.assertEqual(ctx.exception.status_code, 400)
+        # Valid private ranges succeed
+        res = app_mod.api_upsert_zone(
+            app_mod.ZoneReq(name="mgmt_net", label="管理网段", cidrs=["10.0.0.0/8", "192.168.1.5/32"]),
+            user=admin_user,
+        )
+        self.assertTrue(res["ok"])
+
+    def test_csv_import_overwrite_and_reorder_rbac(self):
+        test_op = {"username": "op_test", "role": "operator", "allowed_envs": ["test"]}
+        # Attempting to overwrite an existing prod host via CSV with env_code=test must be blocked
+        csv_payload = "主机名,IP地址,SSH端口,用户名,认证方式,密码或私钥,所属环境,业务标签,备注\nprod-web-01,10.30.1.99,22,root,password,p,test,web,hijack\n"
+        with self.assertRaises(HTTPException) as ctx:
+            app_mod.api_hosts_import(app_mod.BatchImportReq(csv_text=csv_payload, overwrite=True), user=test_op)
+        self.assertEqual(ctx.exception.status_code, 403)
+
+        # Restricted operator cannot reorder global policies
+        with self.assertRaises(HTTPException) as ctx2:
+            app_mod.api_reorder_policies(app_mod.ReorderReq(ordered_ids=[1, 2]), user=test_op)
+        self.assertEqual(ctx2.exception.status_code, 403)
+
+    def test_blocklist_cleared_after_reconcile_in_trace(self):
+        tid = db.create_task("block_ip", "all", {"block_ip": "192.168.100.8", "block_hours": 1})
+        db.finish_task(tid, "success", "ok")
+        db.add_block_history("192.168.100.8", 1, "all", "temp-block", tid)
+        self.assertEqual(runner.trace_packet("192.168.100.8", "10.10.1.21", "tcp", 22)["verdict"], "DENY")
+
+        # After a newer reconcile succeeds, @blocklist is flushed so mgmt_net SSH is allowed again
+        rtid = db.create_task("reconcile", "all", {})
+        db.finish_task(rtid, "success", "ok")
+        self.assertEqual(runner.trace_packet("192.168.100.8", "10.10.1.21", "tcp", 22)["verdict"], "ALLOW")
+
+
+if __name__ == "__main__":
+    unittest.main()
