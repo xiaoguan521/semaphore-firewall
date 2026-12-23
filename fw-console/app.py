@@ -1,7 +1,6 @@
 import hashlib
 import hmac
 import os
-import random
 import threading
 import time
 import urllib.request
@@ -310,50 +309,6 @@ def api_dashboard(_: Dict[str, Any] = Depends(require_auth)):
         "analysis_counts": analysis["counts"],
         "drift_list": [h for h in hosts if h.get("health_status") in ("drift", "offline")][:20],
     }
-
-
-@app.post("/api/dashboard/seed-demo")
-def api_seed_demo(user: Dict[str, Any] = Depends(require_roles("admin", "operator"))):
-    hosts = db.list_hosts(include_secret=False)
-    if not hosts:
-        raise HTTPException(status_code=400, detail="请先添加服务器")
-    now = int(time.time())
-    # Generate sample DROP logs
-    bad_ips = ["45.148.10.22", "185.220.101.5", "103.85.24.19", "10.30.1.21", "10.20.1.31", "194.26.135.8", "91.240.118.172"]
-    bad_ports = [(22, "tcp"), (3306, "tcp"), (6379, "tcp"), (2379, "tcp"), (8080, "tcp"), (445, "tcp"), (1433, "tcp")]
-    logs = []
-    for _ in range(42):
-        h = random.choice(hosts)
-        p, proto = random.choice(bad_ports)
-        logs.append({
-            "host_name": h["name"],
-            "src_ip": random.choice(bad_ips),
-            "dst_ip": h["ip"],
-            "dst_port": p,
-            "proto": proto,
-            "reason": "cross_env_isolation" if random.random() < 0.35 else "default_drop",
-            "created_at": now - random.randint(60, 72000),
-        })
-    db.add_drop_logs(logs)
-
-    # Simulate hit counts on policies (leave 1-2 at 0 to demonstrate zombie rule detection)
-    policies = db.list_policies()
-    hits = {}
-    for idx, p in enumerate(policies):
-        hits[p["id"]] = 0 if idx == len(policies) - 1 else random.randint(12, 8500)
-    db.update_policy_hits(hits)
-
-    # Mark health states (mostly online, 1 drift, 1 offline for dashboard showcase)
-    for idx, h in enumerate(hosts):
-        if idx == 2:
-            db.update_host_health(h["name"], "drift", "检测到表 inet fw_managed 被人工修改，建议执行纠偏重载")
-        elif idx == 17:
-            db.update_host_health(h["name"], "offline", "演示状态：SSH 心跳超时")
-        else:
-            db.update_host_health(h["name"], "online", "", "Kylin Linux Advanced Server V10 | nftables v0.9.6")
-
-    db.add_audit_log(user["username"], user["role"], "seed_demo", "dashboard", "", "生成演示监控数据（拦截日志/命中计数/健康状态）")
-    return {"ok": True}
 
 
 @app.post("/api/alerts/test")

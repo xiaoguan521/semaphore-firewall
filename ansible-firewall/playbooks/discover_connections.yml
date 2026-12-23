@@ -85,7 +85,7 @@
                 "listening": listening,
                 "active_peers": active_peers,
                 "reachable_peers": reachable_peers,
-            }))
+            }, ensure_ascii=False))
           - "{{ inventory_hostname }}"
           - "{{ probe_targets | to_json }}"
           - "{{ probe_ports | to_json }}"

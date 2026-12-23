@@ -164,7 +164,7 @@ function renderDashboard() {
   `;
 
   const renderBars = (items, labelFn, danger = false) => {
-    if (!items || !items.length) return '<div class="muted" style="padding:12px 0;">暂无数据（可点击右上角「生成演示拦截/命中数据」体验）</div>';
+    if (!items || !items.length) return '<div class="muted" style="padding:12px 0;">暂无真实拦截数据（规则下发后，可通过「全量审计」或定时只读审计自动采集）</div>';
     const max = Math.max(...items.map((x) => x.cnt), 1);
     return items.map((x) => `
       <div class="bar-row">
@@ -192,14 +192,6 @@ function renderDashboard() {
 
   document.getElementById('alert-enabled').checked = state.settings.alert_enabled === 'true';
   document.getElementById('alert-webhook').value = state.settings.alert_webhook_url || '';
-}
-
-async function seedDemoData() {
-  try {
-    await api('/api/dashboard/seed-demo', { method: 'POST' });
-    toast('已生成演示拦截日志、命中计数与漂移/失联状态');
-    await loadAll();
-  } catch (e) { toast(e.message); }
 }
 
 async function saveAlertSettings() {
