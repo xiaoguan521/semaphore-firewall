@@ -583,6 +583,7 @@ function openPolicyModal(policyId = null, preset = null) {
   document.getElementById('policy-action').value = p ? (p.action || 'allow') : 'allow';
   document.getElementById('policy-priority').value = p && p.priority != null ? p.priority : ((state.policies.length + 1) * 10);
   document.getElementById('policy-direction').value = p ? p.direction : 'oneway';
+  document.getElementById('policy-enabled').checked = p ? (p.enabled !== false) : true;
   document.getElementById('policy-src-type').value = p ? p.src_type : 'env';
   document.getElementById('policy-src-value').value = p ? (p.src_value || '') : '';
   document.getElementById('policy-dst-type').value = p ? p.dst_type : 'tag';
@@ -1374,7 +1375,7 @@ document.getElementById('env-form').addEventListener('submit', async (e) => {
 });
 document.getElementById('policy-form').addEventListener('submit', async (e) => {
   e.preventDefault(); const id = document.getElementById('policy-id').value; const proto = document.getElementById('policy-proto').value;
-  const payload = { name: document.getElementById('policy-name').value.trim(), action: document.getElementById('policy-action').value, priority: Number(document.getElementById('policy-priority').value || 100), direction: document.getElementById('policy-direction').value, src_type: document.getElementById('policy-src-type').value, src_value: document.getElementById('policy-src-value').value.trim(), dst_type: document.getElementById('policy-dst-type').value, dst_value: document.getElementById('policy-dst-value').value.trim(), same_env_only: document.getElementById('policy-same-env').checked, proto, ports: proto === 'any' ? [] : document.getElementById('policy-ports').value.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean).map((p) => (/^\d+$/.test(p) ? Number(p) : p)), enabled: true, description: document.getElementById('policy-desc').value.trim() };
+  const payload = { name: document.getElementById('policy-name').value.trim(), action: document.getElementById('policy-action').value, priority: Number(document.getElementById('policy-priority').value || 100), direction: document.getElementById('policy-direction').value, src_type: document.getElementById('policy-src-type').value, src_value: document.getElementById('policy-src-value').value.trim(), dst_type: document.getElementById('policy-dst-type').value, dst_value: document.getElementById('policy-dst-value').value.trim(), same_env_only: document.getElementById('policy-same-env').checked, proto, ports: proto === 'any' ? [] : document.getElementById('policy-ports').value.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean).map((p) => (/^\d+$/.test(p) ? Number(p) : p)), enabled: document.getElementById('policy-enabled').checked, description: document.getElementById('policy-desc').value.trim() };
   try { await api(id ? `/api/policies/${id}` : '/api/policies', { method: id ? 'PUT' : 'POST', body: JSON.stringify(payload) }); toast('策略已保存'); closeModal('policy-modal'); await loadAll(); } catch (err) { toast(err.message); }
 });
 document.getElementById('change-form').addEventListener('submit', async (e) => {

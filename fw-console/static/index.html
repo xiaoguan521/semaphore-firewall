@@ -690,6 +690,7 @@
           <div class="form-group"><label>端口（逗号分隔）</label><input type="text" id="policy-ports" placeholder="80, 443" /></div>
         </div>
         <div class="form-group"><label class="switch"><input type="checkbox" id="policy-same-env" /><span>仅限「同环境内」生效（防止跨环境串访）</span></label></div>
+        <div class="form-group"><label class="switch"><input type="checkbox" id="policy-enabled" checked /><span>启用此策略（取消勾选则保留记录但暂不生效，可随时重新开启）</span></label></div>
         <div class="form-group"><label>说明</label><input type="text" id="policy-desc" /></div>
         <div class="modal-footer">
           <button type="button" class="btn btn-default" onclick="closeModal('policy-modal')">取消</button>
@@ -840,6 +841,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=20261223h"></script>
+  <script src="/static/app.js?v=20261223i"></script>
 </body>
 </html>
