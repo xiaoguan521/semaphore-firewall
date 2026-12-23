@@ -289,6 +289,7 @@ def _seed_defaults(conn: sqlite3.Connection):
         "audit_interval_enabled": "false",
         "audit_interval_minutes": "15",
         "last_audit_ts": "0",
+        "probe_ports": "22,80,443,3306,5432,6379,5672,8080,8443,9000,9092,9100,9200,6443,2379",
     }
     for k, v in default_settings.items():
         conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)", (k, v))

@@ -894,6 +894,16 @@ def _execute_task(task_id: int, action: str, target: str, params: Dict[str, Any]
             elif action == "probe_topo":
                 all_hosts = db.list_hosts(include_secret=False)
                 extra_vars["probe_targets"] = [{"name": h["name"], "ip": h["ip"]} for h in all_hosts]
+                raw_ports = db.get_all_settings().get(
+                    "probe_ports",
+                    "22,80,443,3306,5432,6379,5672,8080,8443,9000,9092,9100,9200,6443,2379",
+                )
+                parsed_ports = sorted({
+                    int(p) for p in re.split(r"[,，;\s]+", raw_ports)
+                    if p.strip().isdigit() and 1 <= int(p.strip()) <= 65535
+                })
+                if parsed_ports:
+                    extra_vars["probe_ports"] = parsed_ports
             if extra_vars:
                 cmd.extend(["-e", json.dumps(extra_vars, ensure_ascii=False)])
 

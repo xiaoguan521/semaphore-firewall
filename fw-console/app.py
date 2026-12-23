@@ -210,6 +210,7 @@ class SettingsReq(BaseModel):
     ssh_host_key_checking: Optional[bool] = None
     audit_interval_enabled: Optional[bool] = None
     audit_interval_minutes: Optional[int] = None
+    probe_ports: Optional[str] = None
 
 
 class PromoteLinksReq(BaseModel):
@@ -789,6 +790,15 @@ def api_update_settings(req: SettingsReq, user: Dict[str, Any] = Depends(require
     if req.ssh_host_key_checking is not None: updates["ssh_host_key_checking"] = "true" if req.ssh_host_key_checking else "false"
     if req.audit_interval_enabled is not None: updates["audit_interval_enabled"] = "true" if req.audit_interval_enabled else "false"
     if req.audit_interval_minutes is not None: updates["audit_interval_minutes"] = str(max(5, req.audit_interval_minutes))
+    if req.probe_ports is not None:
+        import re
+        cleaned = sorted({
+            int(p) for p in re.split(r"[,，;\s]+", req.probe_ports)
+            if p.strip().isdigit() and 1 <= int(p.strip()) <= 65535
+        })
+        if not cleaned:
+            raise HTTPException(status_code=400, detail="探测端口列表不能为空，请填写 1–65535 的合法端口（逗号分隔）")
+        updates["probe_ports"] = ",".join(map(str, cleaned))
     db.set_settings(updates)
     db.add_audit_log(user["username"], user["role"], "update_settings", "settings", "global", "更新系统/告警/定时设置", after_obj=updates)
     return {"ok": True}

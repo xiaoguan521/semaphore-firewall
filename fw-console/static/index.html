@@ -779,7 +779,25 @@
         <button class="close-btn" onclick="closeModal('disc-modal')">×</button>
       </div>
       <div class="alert alert-info" style="margin-bottom:10px;">
-        来源说明：<code>活跃连接</code> 来自 <code>ss -tnH state established</code>（零额外发包、最准确）；<code>端口可达</code> 来自常用端口轻量 TCP 探测（0.4s 超时）。勾选确认后可<strong>一键转化为正式单向放行策略</strong>。
+        来源说明：<code>活跃连接</code> 来自 <code>ss -tnH state established</code>（零额外发包、最准确）；<code>端口可达</code> 来自下方维护的常用端口列表（0.4s 超时）。勾选确认后点 <strong>「一键转为放行策略」</strong>，拓扑图与隔离矩阵会立即同步更新。
+      </div>
+      <div class="card" style="padding:10px 12px; margin-bottom:12px; background:#f8fafc;">
+        <div class="form-group" style="margin-bottom:6px;">
+          <label>自定义探测端口列表（逗号分隔，1–65535）</label>
+          <div style="display:flex; gap:8px; align-items:center;">
+            <input type="text" id="probe-ports-input" placeholder="22,80,443,3306,5432,6379..." style="flex:1;" />
+            <button type="button" class="btn btn-primary btn-sm" onclick="saveProbePorts()">保存端口</button>
+          </div>
+          <div class="chips">
+            <button type="button" class="chip" onclick="appendProbePort(5236)">+ 达梦 5236</button>
+            <button type="button" class="chip" onclick="appendProbePort(54321)">+ 金仓 54321</button>
+            <button type="button" class="chip" onclick="appendProbePort(1521)">+ Oracle 1521</button>
+            <button type="button" class="chip" onclick="appendProbePort(8848)">+ Nacos 8848</button>
+            <button type="button" class="chip" onclick="appendProbePort(27017)">+ MongoDB 27017</button>
+            <button type="button" class="chip" onclick="appendProbePort(9090)">+ Prometheus 9090</button>
+            <button type="button" class="chip" onclick="appendProbePort(3000)">+ Grafana 3000</button>
+          </div>
+        </div>
       </div>
       <table class="table">
         <thead>

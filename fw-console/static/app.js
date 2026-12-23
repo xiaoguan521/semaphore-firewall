@@ -579,6 +579,10 @@ async function saveSecuritySettings() {
 }
 
 function openDiscoveredModal() {
+  const pInput = document.getElementById('probe-ports-input');
+  if (pInput) {
+    pInput.value = state.settings.probe_ports || '22,80,443,3306,5432,6379,5672,8080,8443,9000,9092,9100,9200,6443,2379';
+  }
   const tbody = document.getElementById('disc-tbody');
   const empty = document.getElementById('disc-empty');
   if (!state.discoveredLinks.length) {
@@ -598,6 +602,26 @@ function openDiscoveredModal() {
     `).join('');
   }
   document.getElementById('disc-modal').classList.remove('hidden');
+}
+
+function appendProbePort(port) {
+  const input = document.getElementById('probe-ports-input');
+  if (!input) return;
+  const cur = input.value.split(/[,，;\s]+/).map((s) => s.trim()).filter(Boolean);
+  if (!cur.includes(String(port))) cur.push(String(port));
+  input.value = cur.join(',');
+}
+
+async function saveProbePorts() {
+  const val = (document.getElementById('probe-ports-input')?.value || '').trim();
+  if (!val) return toast('请填写至少一个端口');
+  try {
+    await api('/api/settings', { method: 'PUT', body: JSON.stringify({ probe_ports: val }) });
+    toast('探测端口列表已保存，下次运行「自探测互通关系」立即生效');
+    await loadAll();
+    const pInput = document.getElementById('probe-ports-input');
+    if (pInput) pInput.value = state.settings.probe_ports || val;
+  } catch (e) { toast(e.message); }
 }
 
 function toggleAllDisc(checked) {
