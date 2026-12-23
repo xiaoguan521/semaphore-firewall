@@ -578,10 +578,71 @@ async function saveSecuritySettings() {
   } catch (e) { toast(e.message); }
 }
 
+const PROBE_PORT_PRESETS = [
+  { port: 22, label: 'SSH' },
+  { port: 80, label: 'HTTP' },
+  { port: 443, label: 'HTTPS' },
+  { port: 3306, label: 'MySQL' },
+  { port: 5432, label: 'PostgreSQL' },
+  { port: 6379, label: 'Redis' },
+  { port: 5672, label: 'RabbitMQ' },
+  { port: 8080, label: 'Web/8080' },
+  { port: 8443, label: 'HTTPS/8443' },
+  { port: 9000, label: 'MinIO/9000' },
+  { port: 9092, label: 'Kafka' },
+  { port: 9100, label: 'NodeExp' },
+  { port: 9200, label: 'ES' },
+  { port: 6443, label: 'K8s API' },
+  { port: 2379, label: 'etcd' },
+  { port: 5236, label: '达梦' },
+  { port: 54321, label: '金仓' },
+  { port: 1521, label: 'Oracle' },
+  { port: 8848, label: 'Nacos' },
+  { port: 27017, label: 'MongoDB' },
+  { port: 9090, label: 'Prometheus' },
+  { port: 3000, label: 'Grafana' },
+];
+
+function getProbePortsArray() {
+  const raw = document.getElementById('probe-ports-input')?.value || '';
+  return raw.split(/[,，;\s]+/).map((s) => s.trim()).filter((s) => /^\d+$/.test(s) && Number(s) >= 1 && Number(s) <= 65535);
+}
+
+function renderProbePortChips() {
+  const wrap = document.getElementById('probe-port-chips');
+  if (!wrap) return;
+  const active = new Set(getProbePortsArray());
+  wrap.innerHTML = PROBE_PORT_PRESETS.map((item) => {
+    const isOn = active.has(String(item.port));
+    return `<button type="button" class="chip ${isOn ? 'chip-active' : ''}" onclick="toggleProbePort(${item.port})">${isOn ? '✓ ' : '+ '}${esc(item.label)} ${item.port}</button>`;
+  }).join('');
+}
+
+function toggleProbePort(port) {
+  const input = document.getElementById('probe-ports-input');
+  if (!input) return;
+  const pStr = String(port);
+  const cur = getProbePortsArray();
+  const idx = cur.indexOf(pStr);
+  if (idx >= 0) {
+    cur.splice(idx, 1);
+  } else {
+    cur.push(pStr);
+  }
+  const uniq = Array.from(new Set(cur)).sort((a, b) => Number(a) - Number(b));
+  input.value = uniq.join(',');
+  renderProbePortChips();
+}
+
+function appendProbePort(port) {
+  toggleProbePort(port);
+}
+
 function openDiscoveredModal() {
   const pInput = document.getElementById('probe-ports-input');
   if (pInput) {
     pInput.value = state.settings.probe_ports || '22,80,443,3306,5432,6379,5672,8080,8443,9000,9092,9100,9200,6443,2379';
+    renderProbePortChips();
   }
   const tbody = document.getElementById('disc-tbody');
   const empty = document.getElementById('disc-empty');
@@ -604,14 +665,6 @@ function openDiscoveredModal() {
   document.getElementById('disc-modal').classList.remove('hidden');
 }
 
-function appendProbePort(port) {
-  const input = document.getElementById('probe-ports-input');
-  if (!input) return;
-  const cur = input.value.split(/[,，;\s]+/).map((s) => s.trim()).filter(Boolean);
-  if (!cur.includes(String(port))) cur.push(String(port));
-  input.value = cur.join(',');
-}
-
 async function saveProbePorts() {
   const val = (document.getElementById('probe-ports-input')?.value || '').trim();
   if (!val) return toast('请填写至少一个端口');
@@ -620,7 +673,10 @@ async function saveProbePorts() {
     toast('探测端口列表已保存，下次运行「自探测互通关系」立即生效');
     await loadAll();
     const pInput = document.getElementById('probe-ports-input');
-    if (pInput) pInput.value = state.settings.probe_ports || val;
+    if (pInput) {
+      pInput.value = state.settings.probe_ports || val;
+      renderProbePortChips();
+    }
   } catch (e) { toast(e.message); }
 }
 

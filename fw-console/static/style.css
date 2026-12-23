@@ -303,8 +303,17 @@ input:focus, select:focus, textarea:focus { border-color: var(--primary); box-sh
   padding: 3px 9px;
   font-size: 12px;
   cursor: pointer;
+  color: var(--text);
+  transition: all 0.15s;
 }
 .chip:hover { background: #e2e8f0; }
+.chip.chip-active {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #fff;
+  font-weight: 600;
+}
+.chip.chip-active:hover { background: var(--primary-hover); }
 
 .settings-row { display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap; }
 .settings-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
