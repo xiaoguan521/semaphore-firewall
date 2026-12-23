@@ -121,7 +121,7 @@ class EnvReq(BaseModel):
     name: str = Field(..., min_length=1, max_length=64)
     color: str = "#165dff"
     cidrs: List[str] = Field(default_factory=list)
-    intra_allow_all: bool = False
+    intra_allow_all: bool = True
     description: str = ""
 
 

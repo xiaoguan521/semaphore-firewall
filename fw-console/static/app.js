@@ -417,7 +417,7 @@ function openEnvModal(code = null) {
   const el = document.getElementById('env-code'); el.value = e ? e.code : ''; el.readOnly = Boolean(e);
   document.getElementById('env-name').value = e ? e.name : '';
   document.getElementById('env-color').value = e ? e.color : '#165dff';
-  document.getElementById('env-intra').checked = e ? Boolean(e.intra_allow_all) : false;
+  document.getElementById('env-intra').checked = e ? Boolean(e.intra_allow_all) : true;
   document.getElementById('env-cidrs').value = e ? (e.cidrs || []).join('\n') : '';
   document.getElementById('env-desc').value = e ? (e.description || '') : '';
   document.getElementById('env-modal').classList.remove('hidden');

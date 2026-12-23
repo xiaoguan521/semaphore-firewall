@@ -83,7 +83,7 @@ def init_db():
                 name TEXT NOT NULL,
                 color TEXT NOT NULL DEFAULT '#165dff',
                 cidrs_json TEXT NOT NULL DEFAULT '[]',
-                intra_allow_all INTEGER NOT NULL DEFAULT 0,
+                intra_allow_all INTEGER NOT NULL DEFAULT 1,
                 description TEXT NOT NULL DEFAULT '',
                 updated_at INTEGER NOT NULL
             );
@@ -313,10 +313,10 @@ def _seed_defaults(conn: sqlite3.Connection):
     ecount = conn.execute("SELECT COUNT(*) FROM environments").fetchone()[0]
     if ecount == 0:
         default_envs = [
-            ("prod", "生产环境", "#dc2626", [], 0, "核心生产业务，默认与测试/质检严格隔离，仅按策略最小化放行"),
-            ("qa", "质检/预发环境", "#d97706", [], 0, "质检与回归测试环境，与生产/测试默认隔离"),
-            ("test", "测试环境", "#2563eb", [], 0, "日常开发测试环境"),
-            ("infra", "公共基础设施", "#7c3aed", [], 0, "Harbor、Jenkins、GitLab、监控等跨环境公共服务所在域"),
+            ("prod", "生产环境", "#dc2626", [], 1, "核心生产业务，默认同环境互通、跨环境严格隔离，仅按策略最小化放行"),
+            ("qa", "质检/预发环境", "#d97706", [], 1, "质检与回归测试环境，默认同环境互通、与生产/测试隔离"),
+            ("test", "测试环境", "#2563eb", [], 1, "日常开发测试环境，默认同环境互通、与生产/质检隔离"),
+            ("infra", "公共基础设施", "#7c3aed", [], 1, "Harbor、Jenkins、GitLab、监控等跨环境公共服务所在域，默认同环境互通"),
         ]
         for code, name, color, cidrs, intra, desc in default_envs:
             conn.execute(
