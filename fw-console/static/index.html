@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>防火墙集中管理控制台</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261223b" />
+  <link rel="stylesheet" href="/static/style.css?v=20261223c" />
 </head>
 <body>
   <!-- 登录页 -->
@@ -474,7 +474,7 @@
         <div class="card">
           <table class="table">
             <thead>
-              <tr><th>#</th><th>任务类型</th><th>目标范围</th><th>触发人</th><th>状态</th><th>开始时间</th><th>耗时</th><th>操作</th></tr>
+              <tr><th>#</th><th>任务类型</th><th>目标范围</th><th>触发人</th><th>状态</th><th>结果摘要 / 原因</th><th>开始时间</th><th>耗时</th><th>操作</th></tr>
             </thead>
             <tbody id="tasks-tbody"></tbody>
           </table>
@@ -537,7 +537,7 @@
       <form id="host-form">
         <input type="hidden" id="host-id" />
         <div class="form-grid-2">
-          <div class="form-group"><label>主机名称</label><input type="text" id="host-name" required /></div>
+          <div class="form-group"><label>主机名称（建议英文/数字，如 code-scan）</label><input type="text" id="host-name" required placeholder="code-scan" /></div>
           <div class="form-group"><label>IP 地址</label><input type="text" id="host-ip" required /></div>
           <div class="form-group"><label>所属环境</label><select id="host-env"></select></div>
           <div class="form-group"><label>业务标签（逗号分隔）</label><input type="text" id="host-tags" placeholder="web, nginx" /></div>
@@ -748,7 +748,15 @@
           <div class="form-group"><label>英文标识</label><input type="text" id="zone-name" required /></div>
           <div class="form-group"><label>中文名称</label><input type="text" id="zone-label" required /></div>
         </div>
-        <div class="form-group"><label>IP / 网段（每行一个）</label><textarea id="zone-cidrs" rows="5" required></textarea></div>
+        <div class="form-group">
+          <label>IP / 网段（每行一个）</label>
+          <textarea id="zone-cidrs" rows="5" required></textarea>
+          <div class="chips">
+            <button type="button" class="chip" onclick="appendZoneCidr('10.0.0.0/8')">+ 10.0.0.0/8（内网）</button>
+            <button type="button" class="chip" onclick="appendZoneCidr('172.16.0.0/12')">+ 172.16.0.0/12（Docker/内网）</button>
+            <button type="button" class="chip" onclick="appendZoneCidr('192.168.0.0/16')">+ 192.168.0.0/16（办公网）</button>
+          </div>
+        </div>
         <div class="form-group"><label>说明</label><input type="text" id="zone-desc" /></div>
         <div class="modal-footer">
           <button type="button" class="btn btn-default" onclick="closeModal('zone-modal')">取消</button>
@@ -813,6 +821,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=20261223b"></script>
+  <script src="/static/app.js?v=20261223c"></script>
 </body>
 </html>

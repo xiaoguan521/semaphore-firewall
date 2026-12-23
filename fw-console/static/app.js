@@ -762,6 +762,14 @@ function renderZones() {
       <div class="cidr-list">${(z.cidrs || []).map((c) => `<span class="cidr-pill">${esc(c)}</span>`).join('')}</div>
     </div>`).join('');
 }
+function appendZoneCidr(cidr) {
+  const ta = document.getElementById('zone-cidrs');
+  if (!ta) return;
+  const lines = ta.value.split(/[\n,]+/).map((s) => s.trim()).filter(Boolean);
+  if (!lines.includes(cidr)) lines.push(cidr);
+  ta.value = lines.join('\n');
+}
+
 function openZoneModal(name = null) {
   const z = name ? state.zones.find((x) => x.name === name) : null;
   document.getElementById('zone-modal-title').textContent = z ? `编辑：${z.label}` : '新增外部地址簿';
@@ -811,7 +819,7 @@ function renderTasksPage() {
   const empty = document.getElementById('tasks-empty');
   if (!state.tasks.length) { tbody.innerHTML = ''; empty.classList.remove('hidden'); return; }
   empty.classList.add('hidden');
-  tbody.innerHTML = state.tasks.map((t) => `<tr><td>#${t.id}</td><td>${ACTION_LABELS[t.action] || esc(t.action)}</td><td>${esc(t.target)}</td><td>${esc(t.triggered_by)}</td><td><span class="badge badge-${t.status}">${STATUS_LABELS[t.status] || t.status}</span></td><td>${fmtTime(t.created_at)}</td><td>${t.finished_at ? Math.max(1, t.finished_at - t.created_at) + 's' : '运行中'}</td><td><button class="btn btn-default btn-xs" onclick="openLogDrawer(${t.id})">查看日志</button></td></tr>`).join('');
+  tbody.innerHTML = state.tasks.map((t) => `<tr><td>#${t.id}</td><td>${ACTION_LABELS[t.action] || esc(t.action)}</td><td>${esc(t.target)}</td><td>${esc(t.triggered_by)}</td><td><span class="badge badge-${t.status}">${STATUS_LABELS[t.status] || t.status}</span></td><td><span class="muted">${esc(t.summary || '-')}</span></td><td>${fmtTime(t.created_at)}</td><td>${t.finished_at ? Math.max(1, t.finished_at - t.created_at) + 's' : '运行中'}</td><td><button class="btn btn-default btn-xs" onclick="openLogDrawer(${t.id})">查看日志</button></td></tr>`).join('');
 }
 
 async function saveSettings() {

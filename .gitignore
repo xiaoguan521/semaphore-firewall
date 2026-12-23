@@ -10,3 +10,5 @@ fwops_key.pub
 *.retry
 compose.override.yaml
 dist/
+__pycache__/
+*.pyc

@@ -149,6 +149,7 @@ def init_db():
                 target TEXT NOT NULL DEFAULT 'all',
                 params_json TEXT NOT NULL DEFAULT '{}',
                 status TEXT NOT NULL DEFAULT 'running',
+                summary TEXT NOT NULL DEFAULT '',
                 output TEXT NOT NULL DEFAULT '',
                 triggered_by TEXT NOT NULL DEFAULT 'manual',
                 created_at INTEGER NOT NULL,
@@ -253,6 +254,7 @@ def init_db():
             ("policies", "hit_count", "INTEGER NOT NULL DEFAULT 0"),
             ("policies", "last_hit_at", "INTEGER"),
             ("drop_logs", "log_hash", "TEXT NOT NULL DEFAULT ''"),
+            ("tasks", "summary", "TEXT NOT NULL DEFAULT ''"),
         ]
         for tbl, col, ddl in migrations:
             if not _column_exists(conn, tbl, col):
@@ -1063,22 +1065,33 @@ def append_task_output(task_id: int, chunk: str):
         conn.execute("UPDATE tasks SET output = output || ? WHERE id = ?", (chunk, task_id))
 
 
-def finish_task(task_id: int, status: str):
+def finish_task(task_id: int, status: str, summary: str = ""):
     now = int(time.time())
     with get_conn() as conn:
-        conn.execute("UPDATE tasks SET status=?, finished_at=? WHERE id=?", (status, now, task_id))
+        conn.execute("UPDATE tasks SET status=?, summary=?, finished_at=? WHERE id=?", (status, summary[:300], now, task_id))
+
+
+def cleanup_stale_running_tasks() -> int:
+    now = int(time.time())
+    with get_conn() as conn:
+        cur = conn.execute(
+            "UPDATE tasks SET status='failed', summary='容器重启中断', finished_at=? WHERE status='running'",
+            (now,),
+        )
+        return cur.rowcount
 
 
 def list_tasks(limit: int = 50) -> List[Dict[str, Any]]:
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT id, action, target, params_json, status, triggered_by, created_at, finished_at FROM tasks ORDER BY id DESC LIMIT ?",
+            "SELECT id, action, target, params_json, status, summary, triggered_by, created_at, finished_at FROM tasks ORDER BY id DESC LIMIT ?",
             (limit,),
         ).fetchall()
     return [
         {
             "id": r["id"], "action": r["action"], "target": r["target"],
             "params": json.loads(r["params_json"] or "{}"), "status": r["status"],
+            "summary": r["summary"] or "",
             "triggered_by": r["triggered_by"], "created_at": r["created_at"], "finished_at": r["finished_at"],
         }
         for r in rows
@@ -1093,6 +1106,7 @@ def get_task(task_id: int) -> Optional[Dict[str, Any]]:
     return {
         "id": r["id"], "action": r["action"], "target": r["target"],
         "params": json.loads(r["params_json"] or "{}"), "status": r["status"],
+        "summary": r["summary"] or "",
         "output": r["output"], "triggered_by": r["triggered_by"],
         "created_at": r["created_at"], "finished_at": r["finished_at"],
     }

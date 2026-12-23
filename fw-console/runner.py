@@ -868,6 +868,35 @@ def start_task(action: str, target: str = "all", params: Optional[Dict[str, Any]
     return task_id
 
 
+def _summarize_task_output(action: str, output: str, rc: int, found_links: int = 0) -> str:
+    if rc == 0:
+        if action == "probe_topo":
+            return f"探测完成，发现 {found_links} 条互通连接"
+        ok_m = re.findall(r'ok=(\d+)\s+changed=(\d+)', output)
+        if ok_m:
+            return f"执行成功 (ok={ok_m[-1][0]}, changed={ok_m[-1][1]})"
+        return "执行成功"
+    # Extract clear failure reasons for task table
+    to_m = re.search(r'connect to host ([^\s]+) port (\d+): Connection timed out', output)
+    if to_m:
+        return f"SSH 超时: {to_m.group(1)}:{to_m.group(2)}"
+    ref_m = re.search(r'connect to host ([^\s]+) port (\d+): Connection refused', output)
+    if ref_m:
+        return f"SSH 端口拒连: {ref_m.group(1)}:{ref_m.group(2)}"
+    if "Permission denied" in output or "Invalid/incorrect password" in output:
+        return "SSH 认证失败（用户名/密码或私钥错误）"
+    if "Host key verification failed" in output:
+        return "SSH 主机指纹校验失败"
+    if "No such file or directory" in output:
+        return "缺少剧本文件或路径不存在"
+    if "unreachable=1" in output or "UNREACHABLE!" in output:
+        return "目标主机 SSH 不可达"
+    err_m = re.search(r'"msg":\s*"([^"]{1,120})', output)
+    if err_m:
+        return err_m.group(1)
+    return f"执行失败 (exit {rc})"
+
+
 def _execute_task(task_id: int, action: str, target: str, params: Dict[str, Any]):
     workdir: Optional[Path] = None
     full_output: List[str] = []
@@ -875,11 +904,13 @@ def _execute_task(task_id: int, action: str, target: str, params: Dict[str, Any]
         with _RUN_LOCK:
             if not db.list_hosts():
                 db.append_task_output(task_id, "[错误] 尚未添加任何服务器。\n")
-                db.finish_task(task_id, "failed")
+                db.finish_task(task_id, "failed", "尚未添加任何服务器")
                 return
 
             workdir = _build_runtime_dir()
             cmd = ["ansible-playbook", ACTION_PLAYBOOK[action]]
+            if action == "probe_topo":
+                cmd.extend(["-f", "10"])
             if target and target != "all":
                 cmd.extend(["--limit", f"env_{_slug(target[4:])}" if target.startswith("env:") else target])
 
@@ -929,25 +960,27 @@ def _execute_task(task_id: int, action: str, target: str, params: Dict[str, Any]
             rc = proc.wait()
 
             text_out = "".join(full_output)
+            found_links = 0
             if action == "discover":
                 _extract_discover_summary(text_out)
             elif action == "audit":
                 _extract_audit_data(text_out)
             elif action == "probe_topo":
-                found = _extract_probe_data(text_out)
-                db.append_task_output(task_id, f"\n>>> 自探测完成，共提取 {found} 条互通连接记录（请在控制台确认后一键转为策略）\n")
+                found_links = _extract_probe_data(text_out)
+                db.append_task_output(task_id, f"\n>>> 自探测完成，共提取 {found_links} 条互通连接记录（请在控制台确认后一键转为策略）\n")
 
+            summary = _summarize_task_output(action, text_out, rc, found_links=found_links)
             if rc == 0:
                 db.append_task_output(task_id, "\n>>> 任务执行成功 (exit code 0)\n")
-                db.finish_task(task_id, "success")
+                db.finish_task(task_id, "success", summary)
             else:
                 db.append_task_output(task_id, f"\n>>> 任务执行失败 (exit code {rc})\n")
-                db.finish_task(task_id, "failed")
+                db.finish_task(task_id, "failed", summary)
                 if db.get_all_settings().get("alert_enabled") == "true":
-                    send_webhook_alert(f"任务 #{task_id} 执行失败", f"动作: {action}, 目标: {target}, exit code: {rc}")
+                    send_webhook_alert(f"任务 #{task_id} 执行失败", f"动作: {action}, 目标: {target}, 原因: {summary}")
     except Exception as exc:
         db.append_task_output(task_id, f"\n[系统异常] {exc}\n")
-        db.finish_task(task_id, "failed")
+        db.finish_task(task_id, "failed", f"系统异常: {exc}")
     finally:
         if workdir and workdir.exists():
             shutil.rmtree(workdir, ignore_errors=True)

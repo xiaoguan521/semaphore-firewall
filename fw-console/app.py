@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import os
+import re
 import threading
 import time
 import urllib.request
@@ -105,6 +106,7 @@ def _scheduler_loop():
 @app.on_event("startup")
 def on_startup():
     db.init_db()
+    db.cleanup_stale_running_tasks()
     threading.Thread(target=_scheduler_loop, daemon=True).start()
 
 
@@ -352,6 +354,11 @@ def api_list_hosts(user: Dict[str, Any] = Depends(require_auth)):
 
 @app.post("/api/hosts")
 def api_create_host(req: HostReq, user: Dict[str, Any] = Depends(require_roles("admin", "operator"))):
+    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", req.name.strip()):
+        raise HTTPException(
+            status_code=400,
+            detail="主机名请使用英文字母、数字、短横线、下划线或点（如 code-scan、mgmt-local），中文请填到「备注」字段",
+        )
     try:
         hid = db.upsert_host(req.model_dump())
         safe_after = {k: v for k, v in req.model_dump().items() if k != "secret"}
