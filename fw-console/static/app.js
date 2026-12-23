@@ -126,14 +126,18 @@ function escJs(str) {
 }
 
 function showLogin() {
+  document.body.classList.remove('role-readonly', 'role-nonadmin');
   document.getElementById('app-view').classList.add('hidden');
   document.getElementById('login-view').classList.remove('hidden');
 }
 
 function showApp(user) {
   state.user = user;
+  const role = user.role || 'viewer';
+  document.body.classList.toggle('role-readonly', role !== 'admin' && role !== 'operator');
+  document.body.classList.toggle('role-nonadmin', role !== 'admin');
   document.getElementById('current-user').textContent = user.display_name || user.username || 'admin';
-  document.getElementById('current-role').textContent = `角色: ${user.role || 'viewer'}`;
+  document.getElementById('current-role').textContent = `角色: ${role}`;
   document.getElementById('login-view').classList.add('hidden');
   document.getElementById('app-view').classList.remove('hidden');
 }
@@ -301,11 +305,11 @@ function renderGlobalSyncBanner() {
   if (polBtn) {
     if (pendingHosts > 0) {
       polBtn.textContent = `🚀 下发待同步主机 (${pendingHosts} 台)`;
-      polBtn.className = 'btn btn-danger';
+      polBtn.className = 'btn btn-danger write-action';
       polBtn.disabled = false;
     } else {
       polBtn.textContent = totalHosts > 0 ? `✅ 全部已同步 (${totalHosts} 台)` : '🚀 下发待同步主机';
-      polBtn.className = 'btn btn-default';
+      polBtn.className = 'btn btn-default write-action';
       polBtn.disabled = true;
     }
   }
@@ -349,7 +353,7 @@ function renderDashboard() {
         <span style="display:inline-flex; align-items:center; gap:8px; flex-wrap:wrap; justify-content:flex-end;">
           <span class="muted">${esc(h.diff_summary)}</span>
           <button class="btn btn-default btn-xs" onclick="openHostPreview('${escJs(h.name)}')">看差异</button>
-          <button class="btn btn-danger btn-xs" onclick="confirmApply('${escJs(h.name)}')">下发</button>
+          <button class="btn btn-danger btn-xs write-action" onclick="confirmApply('${escJs(h.name)}')">下发</button>
         </span>
       </div>`).join('') + morePendingNote
     : '<div class="muted" style="padding:8px 0;">✅ 所有纳管服务器的策略均已与当前控制台配置完全同步，无遗漏或待下发主机。</div>';
@@ -530,12 +534,12 @@ function renderHosts() {
         <td>
           <div class="ops-cell">
             <button class="btn btn-default btn-xs" onclick="openHostPreview('${escJs(h.name)}')">生效规则</button>
-            <button class="btn btn-default btn-xs" onclick="runTask('discover', '${escJs(h.name)}')">摸底</button>
-            <button class="btn btn-default btn-xs" onclick="runTask('check', '${escJs(h.name)}')">检查</button>
-            <button class="btn btn-danger btn-xs" onclick="confirmApply('${escJs(h.name)}')">下发</button>
-            <button class="btn btn-default btn-xs" onclick="confirmRemove('${escJs(h.name)}')">撤回</button>
-            <button class="btn btn-default btn-xs" onclick="openHostModal(${h.id})">编辑</button>
-            <button class="btn btn-default btn-xs" onclick="deleteHost(${h.id}, '${escJs(h.name)}')">删除</button>
+            <button class="btn btn-default btn-xs write-action" onclick="runTask('discover', '${escJs(h.name)}')">摸底</button>
+            <button class="btn btn-default btn-xs write-action" onclick="runTask('check', '${escJs(h.name)}')">检查</button>
+            <button class="btn btn-danger btn-xs write-action" onclick="confirmApply('${escJs(h.name)}')">下发</button>
+            <button class="btn btn-default btn-xs admin-only" onclick="confirmRemove('${escJs(h.name)}')">撤回</button>
+            <button class="btn btn-default btn-xs write-action" onclick="openHostModal(${h.id})">编辑</button>
+            <button class="btn btn-default btn-xs write-action" onclick="deleteHost(${h.id}, '${escJs(h.name)}')">删除</button>
           </div>
         </td>
       </tr>
@@ -889,9 +893,9 @@ function renderPolicies() {
         <td>${hitBadge}</td>
         <td>
           <div class="ops-cell">
-            <button class="btn ${hasPending ? 'btn-danger' : 'btn-default'} btn-xs" onclick="openPolicyDeployModal(${p.id})">${hasPending ? '🚀 下发' : '详情'}</button>
-            <button class="btn btn-default btn-xs" onclick="openPolicyModal(${p.id})">编辑</button>
-            <button class="btn btn-default btn-xs" onclick="deletePolicy(${p.id})">删除</button>
+            <button class="btn ${hasPending ? 'btn-danger' : 'btn-default'} btn-xs" onclick="openPolicyDeployModal(${p.id})">${hasPending ? '详情 / 下发' : '详情'}</button>
+            <button class="btn btn-default btn-xs write-action" onclick="openPolicyModal(${p.id})">编辑</button>
+            <button class="btn btn-default btn-xs write-action" onclick="deletePolicy(${p.id})">删除</button>
           </div>
         </td>
       </tr>
@@ -909,7 +913,7 @@ function renderPolicies() {
       <td><code>ANY (全部)</code></td>
       <td><span class="muted">随环境主机同步</span></td>
       <td><span class="muted">内置</span></td>
-      <td><button class="btn btn-default btn-xs" onclick="openEnvModal('${escJs(e.code)}')">调整开关</button></td>
+      <td><button class="btn btn-default btn-xs write-action" onclick="openEnvModal('${escJs(e.code)}')">调整开关</button></td>
     </tr>
   `).join('');
 
@@ -999,8 +1003,8 @@ function openPolicyDeployModal(policyId) {
           <td>${timeTxt}</td>
           <td>
             <div class="ops-cell">
-              <button class="btn btn-default btn-xs" onclick="runTask('check', '${escJs(h.name)}')">检查</button>
-              <button class="btn ${h.status === 'synced' ? 'btn-default' : 'btn-danger'} btn-xs" onclick="closeModal('policy-deploy-modal'); confirmApply('${escJs(h.name)}')">${h.status === 'synced' ? '重推' : '下发'}</button>
+              <button class="btn btn-default btn-xs write-action" onclick="runTask('check', '${escJs(h.name)}')">检查</button>
+              <button class="btn ${h.status === 'synced' ? 'btn-default' : 'btn-danger'} btn-xs write-action" onclick="closeModal('policy-deploy-modal'); confirmApply('${escJs(h.name)}')">${h.status === 'synced' ? '重推' : '下发'}</button>
             </div>
           </td>
         </tr>
@@ -1065,8 +1069,8 @@ function openBaselineDeployModal() {
           <td>${timeTxt}</td>
           <td>
             <div class="ops-cell">
-              <button class="btn btn-default btn-xs" onclick="runTask('check', '${escJs(h.name)}')">检查</button>
-              <button class="btn ${st === 'synced' ? 'btn-default' : 'btn-danger'} btn-xs" onclick="closeModal('policy-deploy-modal'); confirmApply('${escJs(h.name)}')">${st === 'synced' ? '重推' : '下发'}</button>
+              <button class="btn btn-default btn-xs write-action" onclick="runTask('check', '${escJs(h.name)}')">检查</button>
+              <button class="btn ${st === 'synced' ? 'btn-default' : 'btn-danger'} btn-xs write-action" onclick="closeModal('policy-deploy-modal'); confirmApply('${escJs(h.name)}')">${st === 'synced' ? '重推' : '下发'}</button>
             </div>
           </td>
         </tr>
@@ -1888,10 +1892,34 @@ function renderTopology() {
 }
 
 // --- Tasks & Drawer ---
+function _collectTargetActiveBlocks(target) {
+  const clean = String(target || 'all').trim();
+  let matched = [];
+  if (clean === 'all') {
+    matched = state.hosts.map((h) => h.name);
+  } else if (clean.startsWith('env:')) {
+    const ec = clean.slice(4).trim();
+    matched = state.hosts.filter((h) => h.env_code === ec).map((h) => h.name);
+  } else {
+    const set = new Set(clean.split(',').map((s) => s.trim()).filter(Boolean));
+    matched = state.hosts.filter((h) => set.has(h.name)).map((h) => h.name);
+  }
+  const ips = new Set();
+  matched.forEach((hn) => {
+    const hs = state.hostSync && state.hostSync[hn];
+    ((hs && hs.active_block_ips) || []).forEach((ip) => ips.add(ip));
+  });
+  return Array.from(ips).sort();
+}
+
 function confirmApply(target, displayLabel = '') {
   const mgmt = state.zones.find((z) => z.name === 'mgmt_net');
   const label = displayLabel || target;
-  if (!confirm(`确定向【${label}】下发规则吗？\n当前 mgmt_net: ${mgmt ? mgmt.cidrs.join(', ') : '(空)'}\n失败将自动 180 秒回滚。`)) return;
+  const activeBlocks = _collectTargetActiveBlocks(target);
+  const blockWarn = activeBlocks.length
+    ? `\n\n⚠️ 提醒：目标主机当前有 ${activeBlocks.length} 个未过期的临时应急封 IP（${activeBlocks.slice(0, 5).join(', ')}${activeBlocks.length > 5 ? ' 等' : ''}），下发重载规则表后将被清空；如需长期封禁请转为显式 DENY 策略。`
+    : '';
+  if (!confirm(`确定向【${label}】下发规则吗？\n当前 mgmt_net: ${mgmt ? mgmt.cidrs.join(', ') : '(空)'}\n失败将自动 180 秒回滚。${blockWarn}`)) return;
   runTask('apply', target);
 }
 

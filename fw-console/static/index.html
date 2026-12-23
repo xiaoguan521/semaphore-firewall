@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>防火墙集中管理控制台</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261223h" />
+  <link rel="stylesheet" href="/static/style.css?v=20261223i" />
 </head>
 <body>
   <!-- 登录页 -->
@@ -68,8 +68,8 @@
         </div>
         <div class="header-actions">
           <button class="btn btn-default btn-sm" onclick="jumpToPendingHosts()">🔍 查看待同步清单</button>
-          <button class="btn btn-default btn-sm" onclick="checkAllPendingHosts()">📋 预览待同步 Diff</button>
-          <button class="btn btn-danger btn-sm" id="btn-global-apply-pending" onclick="applyAllPendingHosts()">🚀 一键下发待同步</button>
+          <button class="btn btn-default btn-sm write-action" onclick="checkAllPendingHosts()">📋 预览待同步 Diff</button>
+          <button class="btn btn-danger btn-sm write-action" id="btn-global-apply-pending" onclick="applyAllPendingHosts()">🚀 一键下发待同步</button>
         </div>
       </div>
 
@@ -93,7 +93,7 @@
             <h3 class="card-title" style="margin:0;">🚀 策略待下发 / 未同步服务器</h3>
             <div class="header-actions">
               <button class="btn btn-default btn-xs" onclick="jumpToPendingHosts()">前往服务器页</button>
-              <button class="btn btn-danger btn-xs" id="dash-btn-apply-pending" onclick="applyAllPendingHosts()">🚀 一键下发全部待同步</button>
+              <button class="btn btn-danger btn-xs write-action" id="dash-btn-apply-pending" onclick="applyAllPendingHosts()">🚀 一键下发全部待同步</button>
             </div>
           </div>
           <div id="dash-pending-list"></div>
@@ -167,11 +167,11 @@
         <div class="toolbar">
           <div class="env-filters" id="host-env-filters"></div>
           <div class="header-actions">
-            <button class="btn btn-default btn-sm" id="btn-scoped-discover" onclick="runScopedTask('discover')">🔍 批量摸底</button>
-            <button class="btn btn-default btn-sm" id="btn-scoped-probe" onclick="runScopedTask('probe_topo')">📡 批量探测</button>
-            <button class="btn btn-default btn-sm" id="btn-scoped-check" onclick="runScopedTask('check')">📋 批量检查(diff)</button>
-            <button class="btn btn-primary btn-sm hidden" id="btn-apply-pending-hosts" onclick="applyScopedPendingHosts()">⚡ 仅下发待同步 (0)</button>
-            <button class="btn btn-danger btn-sm" id="btn-scoped-apply" onclick="confirmApply(currentHostTarget())">🚀 安全下发</button>
+            <button class="btn btn-default btn-sm write-action" id="btn-scoped-discover" onclick="runScopedTask('discover')">🔍 批量摸底</button>
+            <button class="btn btn-default btn-sm write-action" id="btn-scoped-probe" onclick="runScopedTask('probe_topo')">📡 批量探测</button>
+            <button class="btn btn-default btn-sm write-action" id="btn-scoped-check" onclick="runScopedTask('check')">📋 批量检查(diff)</button>
+            <button class="btn btn-primary btn-sm hidden write-action" id="btn-apply-pending-hosts" onclick="applyScopedPendingHosts()">⚡ 仅下发待同步 (0)</button>
+            <button class="btn btn-danger btn-sm write-action" id="btn-scoped-apply" onclick="confirmApply(currentHostTarget())">🚀 安全下发</button>
           </div>
         </div>
 
@@ -301,10 +301,10 @@
           </div>
           <div class="header-actions">
             <button class="btn btn-default" onclick="analyzeAndShow()">🧪 冲突与冗余检测</button>
-            <button class="btn btn-default" onclick="runTask('audit', 'all')">📈 采集命中计数</button>
-            <button class="btn btn-default" onclick="runTask('check', 'all')">📋 预览 Diff</button>
-            <button class="btn btn-danger" id="btn-policies-apply-pending" onclick="applyAllPendingHosts()">🚀 下发待同步主机</button>
-            <button class="btn btn-primary" onclick="openPolicyModal()">+ 新增策略</button>
+            <button class="btn btn-default write-action" onclick="runTask('audit', 'all')">📈 采集命中计数</button>
+            <button class="btn btn-default write-action" onclick="runTask('check', 'all')">📋 预览 Diff</button>
+            <button class="btn btn-danger write-action" id="btn-policies-apply-pending" onclick="applyAllPendingHosts()">🚀 下发待同步主机</button>
+            <button class="btn btn-primary write-action" onclick="openPolicyModal()">+ 新增策略</button>
           </div>
         </div>
 
@@ -666,7 +666,7 @@
       <div id="preview-removed-wrap" class="alert alert-warn hidden" style="margin-top:12px;"></div>
       <div class="modal-footer">
         <button type="button" class="btn btn-default" onclick="closeModal('preview-modal')">关闭</button>
-        <button type="button" class="btn btn-danger hidden" id="preview-apply-btn">🚀 立即下发此主机</button>
+        <button type="button" class="btn btn-danger hidden write-action" id="preview-apply-btn">🚀 立即下发此主机</button>
       </div>
     </div>
   </div>
@@ -931,14 +931,14 @@
       <div id="pdeploy-empty" class="empty-state hidden">当前没有匹配或受此策略影响的服务器。</div>
       <div class="modal-footer">
         <button type="button" class="btn btn-default" onclick="closeModal('policy-deploy-modal')">关闭</button>
-        <button type="button" class="btn btn-default hidden" id="pdeploy-btn-check">📋 检查待同步 Diff</button>
-        <button type="button" class="btn btn-default hidden" id="pdeploy-btn-apply-all">🔄 重推全部目标主机</button>
-        <button type="button" class="btn btn-danger hidden" id="pdeploy-btn-apply-pending">🚀 一键下发待同步主机</button>
+        <button type="button" class="btn btn-default hidden write-action" id="pdeploy-btn-check">📋 检查待同步 Diff</button>
+        <button type="button" class="btn btn-default hidden write-action" id="pdeploy-btn-apply-all">🔄 重推全部目标主机</button>
+        <button type="button" class="btn btn-danger hidden write-action" id="pdeploy-btn-apply-pending">🚀 一键下发待同步主机</button>
       </div>
     </div>
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=20261223o"></script>
+  <script src="/static/app.js?v=20261223p"></script>
 </body>
 </html>

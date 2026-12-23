@@ -553,6 +553,140 @@ class TestFirewallConsoleCore(unittest.TestCase):
         self.assertEqual(s3["hosts"]["prod-web-01"]["sync_status"], "outdated")
         self.assertEqual(s3["hosts"]["prod-web-01"]["rule_statuses"]["__intra_env__"], "added")
 
+    def test_conflict_preserved_and_active_block_notice(self):
+        import io
+        from unittest import mock
+
+        # 1. __FW_APPLIED__ with :CONFLICT=firewalld preserves drift health while recording applied_plan_sha
+        plan = runner.compile_firewall_plan()
+        out_conflict = f'ok: [prod-db-01] => {{"msg": "__FW_APPLIED__:prod-db-01:{"a" * 64}:CONFLICT=firewalld"}}\n'
+        applied = runner._extract_applied_sha(out_conflict, plan=plan, task_id=71)
+        self.assertEqual(applied, ["prod-db-01"])
+        h_row = [h for h in db.list_hosts() if h["name"] == "prod-db-01"][0]
+        self.assertEqual(h_row["applied_plan_sha"], plan["host_desired_meta"]["prod-db-01"]["desired_plan_sha"])
+        self.assertEqual(h_row["health_status"], "drift")
+        self.assertIn("firewalld", h_row["drift_detail"])
+        self.assertEqual(runner.compute_sync_status()["hosts"]["prod-db-01"]["sync_status"], "drift")
+
+        # 2. Active temporary block IP is exposed in sync status and reported when apply reloads table
+        btid = db.create_task("block_ip", "prod-db-01", {"block_ip": "203.0.113.55", "block_hours": 2})
+        db.finish_task(btid, "success", "ok")
+        db.add_block_history("203.0.113.55", 2, "prod-db-01", "brute-force", btid)
+
+        sync_blk = runner.compute_sync_status()
+        self.assertIn("203.0.113.55", sync_blk["hosts"]["prod-db-01"]["active_block_ips"])
+        self.assertEqual(sync_blk["hosts"]["test-app-01"]["active_block_ips"], [])
+
+        tid = db.create_task("apply", "prod-db-01", "tester")
+
+        class _FakeProc:
+            def __init__(self, out_text: str):
+                self.stdout = io.StringIO(out_text)
+                self.pid = 88888
+
+            def wait(self):
+                return 0
+
+        with mock.patch.object(
+            runner.subprocess,
+            "Popen",
+            return_value=_FakeProc(f'ok: [prod-db-01] => {{"msg": "__FW_APPLIED__:prod-db-01:{"b" * 64}"}}\n'),
+        ):
+            runner._execute_task(tid, "apply", "prod-db-01", {})
+
+        task_row = db.get_task(tid)
+        self.assertEqual(task_row["status"], "success")
+        self.assertIn("203.0.113.55", task_row["output"])
+        self.assertIn("临时应急封 IP", task_row["output"])
+        # Without conflict marker, drift is now cleanly cleared
+        self.assertEqual(runner.compute_sync_status()["hosts"]["prod-db-01"]["sync_status"], "synced")
+
+    def test_wal_cache_and_rbac_dashboard_policies_scoping(self):
+        import sqlite3
+        import engine as eng_mod
+
+        for p in db.list_policies():
+            db.delete_policy(p["id"])
+        pid_prod = db.upsert_policy({
+            "priority": 10, "action": "deny", "name": "prod-only-deny",
+            "direction": "oneway", "src_type": "any", "src_value": "",
+            "dst_type": "env", "dst_value": "prod",
+            "proto": "tcp", "ports": [3306], "enabled": True,
+        })
+        pid_test = db.upsert_policy({
+            "priority": 20, "action": "allow", "name": "test-only-allow",
+            "direction": "oneway", "src_type": "zone", "src_value": "mgmt_net",
+            "dst_type": "env", "dst_value": "test",
+            "proto": "tcp", "ports": [8000], "enabled": True,
+        })
+
+        # Add drop logs for prod vs test and pending changes for prod vs test
+        db.add_drop_logs([
+            {"host_name": "prod-db-01", "src_ip": "1.1.1.1", "dst_ip": "10.10.1.21", "dst_port": 3306, "proto": "tcp", "reason": "drop", "log_hash": "h1"},
+            {"host_name": "prod-web-01", "src_ip": "1.1.1.2", "dst_ip": "10.10.1.11", "dst_port": 80, "proto": "tcp", "reason": "drop", "log_hash": "h2"},
+            {"host_name": "test-app-01", "src_ip": "2.2.2.2", "dst_ip": "10.30.1.11", "dst_port": 8000, "proto": "tcp", "reason": "drop", "log_hash": "h3"},
+        ])
+        db.create_change_request("prod-cr", "", "env:prod", "admin", {})
+        db.create_change_request("test-cr", "", "env:test", "op_test", {})
+
+        test_op = {"username": "op_test", "role": "operator", "allowed_envs": ["test"]}
+        admin_user = {"username": "admin", "role": "admin", "allowed_envs": ["*"]}
+
+        # /api/policies hides out_of_scope prod policy for test-only operator
+        pols_test = app_mod.api_list_policies(user=test_op)
+        pol_ids_test = [p["id"] for p in pols_test["items"]]
+        self.assertIn(pid_test, pol_ids_test)
+        self.assertNotIn(pid_prod, pol_ids_test)
+
+        # /api/dashboard scopes drops, policies, and pending_changes to test env
+        dash_test = app_mod.api_dashboard(user=test_op)
+        dash_admin = app_mod.api_dashboard(user=admin_user)
+        self.assertEqual(dash_test["kpi"]["drops_24h"], 1)
+        self.assertEqual(dash_admin["kpi"]["drops_24h"], 3)
+        self.assertEqual(dash_test["kpi"]["total_policies"], 1)
+        self.assertEqual(dash_test["kpi"]["deny_policies"], 0)
+        self.assertEqual(dash_admin["kpi"]["total_policies"], 2)
+        self.assertEqual(dash_test["kpi"]["pending_changes"], 1)
+        self.assertEqual(dash_admin["kpi"]["pending_changes"], 2)
+
+        # Simulate another worker process mutating SQLite directly (bypassing db.get_write_seq())
+        eng_mod.invalidate_plan_cache()
+        plan_before = runner.compile_firewall_plan()
+        self.assertEqual(plan_before["default_policy"], "accept")
+        seq_before = db.get_write_seq()
+
+        ext_conn = sqlite3.connect(str(db.DB_PATH))
+        try:
+            ext_conn.execute("UPDATE settings SET value='drop' WHERE key='fw_default_policy'")
+            ext_conn.commit()
+        finally:
+            ext_conn.close()
+
+        self.assertEqual(db.get_write_seq(), seq_before)
+        plan_after = runner.compile_firewall_plan()
+        self.assertEqual(plan_after["default_policy"], "drop")
+
+    def test_ansible_tasks_yaml_and_runtime_dir(self):
+        import shutil
+        import yaml
+
+        # Verify Ansible role tasks YAML parses cleanly after edits
+        tasks_file = Path(__file__).resolve().parents[2] / "ansible-firewall" / "roles" / "firewall" / "tasks" / "main.yml"
+        parsed_tasks = yaml.safe_load(tasks_file.read_text(encoding="utf-8"))
+        self.assertIsInstance(parsed_tasks, list)
+        self.assertTrue(any("CONFLICT=" in str(t) for t in parsed_tasks))
+
+        # Verify _build_runtime_dir generates valid YAML group_vars and host_vars
+        workdir = runner._build_runtime_dir(target="all")
+        try:
+            gv = yaml.safe_load((workdir / "playbooks" / "group_vars" / "all.yml").read_text(encoding="utf-8"))
+            self.assertIn("fw_zones", gv)
+            self.assertIn("mgmt_net", gv["fw_zones"])
+            hv = yaml.safe_load((workdir / "playbooks" / "host_vars" / "prod-db-01.yml").read_text(encoding="utf-8"))
+            self.assertIn("fw_host_rules", hv)
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

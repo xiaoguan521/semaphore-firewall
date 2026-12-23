@@ -627,5 +627,8 @@ input:focus, select:focus, textarea:focus { border-color: var(--primary); box-sh
 }
 .link-btn:hover { color: var(--primary-hover); }
 
+body.role-readonly .write-action { display: none !important; }
+body.role-nonadmin .admin-only { display: none !important; }
+
 
 

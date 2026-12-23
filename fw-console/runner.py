@@ -409,8 +409,8 @@ def stop_task(task_id: int) -> bool:
 def _extract_applied_sha(output: str, plan: Optional[Dict[str, Any]] = None, task_id: Optional[int] = None) -> List[str]:
     applied_hosts: List[str] = []
     meta_map = (plan or {}).get("host_desired_meta") or {}
-    for m in re.finditer(r'__FW_APPLIED__:([^:\s"\\]+):([0-9a-fA-F]{64})', output):
-        hname, sha = m.group(1), m.group(2)
+    for m in re.finditer(r'__FW_APPLIED__:([^:\s"\\]+):([0-9a-fA-F]{64})(?::CONFLICT=([A-Za-z0-9_,/-]+))?', output):
+        hname, sha, conflict_svcs = m.group(1), m.group(2), (m.group(3) or "").strip()
         meta = meta_map.get(hname)
         if meta:
             db.update_host_applied_state(
@@ -422,7 +422,15 @@ def _extract_applied_sha(output: str, plan: Optional[Dict[str, Any]] = None, tas
             )
         else:
             db.update_host_applied_state(hname, sha, plan_sha="", applied_policies={}, task_id=task_id)
-        db.update_host_health(hname, "online", "")
+        if conflict_svcs:
+            svcs_lbl = "/".join(s.strip() for s in conflict_svcs.split(",") if s.strip())
+            db.update_host_health(
+                hname,
+                "drift",
+                f"检测到 {svcs_lbl} 正在运行，可能与 fw_managed 产生双重拦截冲突",
+            )
+        else:
+            db.update_host_health(hname, "online", "")
         if hname not in applied_hosts:
             applied_hosts.append(hname)
     return applied_hosts
@@ -546,6 +554,11 @@ def _execute_task(task_id: int, action: str, target: str, params: Dict[str, Any]
                 h["name"] for h in latest_hosts
                 if h["name"] in resolved_targets and h.get("health_status") == "drift"
             ]
+            pre_apply_blocks = (
+                db.get_active_blocked_ips_by_host([h for h in latest_hosts if h["name"] in resolved_targets])
+                if action in ("apply", "reconcile")
+                else {}
+            )
 
             plan = compile_firewall_plan()
             workdir = _build_runtime_dir(target=target, plan=plan)
@@ -659,6 +672,15 @@ def _execute_task(task_id: int, action: str, target: str, params: Dict[str, Any]
                         task_id,
                         f"\n>>> 已同步记录下发状态的主机 ({len(applied_hosts)} 台): {', '.join(applied_hosts)}\n",
                     )
+                    flushed_ips = sorted({
+                        ip for hn in applied_hosts for ip in (pre_apply_blocks.get(hn) or [])
+                    })
+                    if flushed_ips:
+                        preview_ips = ", ".join(flushed_ips[:8]) + (" 等" if len(flushed_ips) > 8 else "")
+                        db.append_task_output(
+                            task_id,
+                            f">>> 提示：本次重载规则表已清空目标主机上未过期的临时应急封 IP ({preview_ips})，如需长期拦截请重新封禁或转为显式 DENY 策略。\n",
+                        )
             elif action == "remove":
                 _extract_removed_hosts(text_out)
             elif action == "probe_topo":

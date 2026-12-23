@@ -10,17 +10,26 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import db
 
 _CACHE_LOCK = threading.Lock()
-_PLAN_CACHE: Dict[Tuple[str, int, int], Dict[str, Any]] = {}
-_SYNC_CACHE: Dict[Tuple[Tuple[str, int, int], Tuple[str, ...]], Dict[str, Any]] = {}
+_PLAN_CACHE: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+_SYNC_CACHE: Dict[Tuple[Tuple[Any, ...], Tuple[str, ...]], Dict[str, Any]] = {}
 
 
-def _db_cache_key() -> Tuple[str, int, int]:
-    path_s = str(db.DB_PATH)
+def _stat_sig(path_s: str) -> Tuple[int, int]:
     try:
-        mtime_ns = os.stat(path_s).st_mtime_ns
+        st = os.stat(path_s)
+        return (st.st_mtime_ns, st.st_size)
     except OSError:
-        mtime_ns = 0
-    return (path_s, db.get_write_seq(), mtime_ns)
+        return (0, 0)
+
+
+def _db_cache_key() -> Tuple[Any, ...]:
+    path_s = str(db.DB_PATH)
+    return (
+        path_s,
+        db.get_write_seq(),
+        _stat_sig(path_s),
+        _stat_sig(f"{path_s}-wal"),
+    )
 
 
 def invalidate_plan_cache() -> None:
@@ -558,7 +567,7 @@ def compute_sync_status(
     returning per-host sync diffs and per-policy deployment coverage across servers.
     """
     use_cache = plan is None
-    db_key: Optional[Tuple[str, int, int]] = None
+    db_key: Optional[Tuple[Any, ...]] = None
     env_key: Tuple[str, ...] = ("*",)
     if use_cache:
         db_key = _db_cache_key()
@@ -580,6 +589,7 @@ def compute_sync_status(
         hosts = all_hosts
 
     desired_meta_map = plan.get("host_desired_meta") or {}
+    active_blocks_map = db.get_active_blocked_ips_by_host(hosts)
     host_sync: Dict[str, Dict[str, Any]] = {}
     pending_host_names: List[str] = []
 
@@ -751,6 +761,7 @@ def compute_sync_status(
             "desired_rule_count": rule_count,
             "applied_at": h.get("applied_at"),
             "applied_task_id": h.get("applied_task_id"),
+            "active_block_ips": active_blocks_map.get(hname) or [],
             "diff_summary": diff_summary,
             "diff": {
                 "added": added,

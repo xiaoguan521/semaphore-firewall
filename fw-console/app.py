@@ -356,18 +356,42 @@ def me(user: Dict[str, Any] = Depends(require_auth)):
     return user
 
 
+def _change_in_user_scope(cr: Dict[str, Any], user: Dict[str, Any], allowed_host_names: set) -> bool:
+    allowed = user.get("allowed_envs") or ["*"]
+    if "*" in allowed:
+        return True
+    tgt = (cr.get("target") or "all").strip()
+    if tgt == "all":
+        return True
+    if tgt.startswith("env:"):
+        return _env_allowed(user, tgt[4:].strip())
+    names = {x.strip() for x in tgt.split(",") if x.strip()}
+    return bool(names & allowed_host_names)
+
+
 # --- Dashboard & Monitoring ---
 @app.get("/api/dashboard")
 def api_dashboard(user: Dict[str, Any] = Depends(require_auth)):
     allowed_envs = user.get("allowed_envs") or ["*"]
+    is_restricted = "*" not in allowed_envs
     hosts = [h for h in db.list_hosts(include_secret=False) if _env_allowed(user, h["env_code"])]
+    host_name_set = {h["name"] for h in hosts}
     envs = [e for e in db.list_environments() if _env_allowed(user, e["code"])]
-    policies = db.list_policies()
+    all_policies = db.list_policies()
     analysis = runner.analyze_policies()
     sync = runner.compute_sync_status(allowed_envs=allowed_envs)
     sync_sum = sync["summary"]
-    drops = db.get_drop_stats(hours=24)
-    pending_changes = sum(1 for c in db.list_change_requests(50) if c["status"] == "pending")
+    if is_restricted:
+        pol_map = sync["policies"]
+        policies = [p for p in all_policies if (pol_map.get(str(p["id"])) or {}).get("status") != "out_of_scope"]
+        drops = db.get_drop_stats(hours=24, host_names=list(host_name_set))
+    else:
+        policies = all_policies
+        drops = db.get_drop_stats(hours=24)
+    pending_changes = sum(
+        1 for c in db.list_change_requests(50)
+        if c["status"] == "pending" and _change_in_user_scope(c, user, host_name_set)
+    )
 
     health_counts = {"online": 0, "offline": 0, "drift": 0, "unknown": 0}
     for h in hosts:
@@ -586,12 +610,19 @@ def api_hosts_import(req: BatchImportReq, user: Dict[str, Any] = Depends(require
 # --- Policies, Reorder & Conflict Analysis ---
 @app.get("/api/policies")
 def api_list_policies(user: Dict[str, Any] = Depends(require_auth)):
+    allowed_envs = user.get("allowed_envs") or ["*"]
+    is_restricted = "*" not in allowed_envs
     items = db.list_policies()
-    sync = runner.compute_sync_status(allowed_envs=user.get("allowed_envs"))
+    sync = runner.compute_sync_status(allowed_envs=allowed_envs)
     pol_sync_map = sync["policies"]
+    filtered_items = []
     for p in items:
-        p["deploy_status"] = pol_sync_map.get(str(p["id"])) or {}
-    return {"items": items, "baseline_ssh": sync["baseline_ssh"], "sync_summary": sync["summary"]}
+        ds = pol_sync_map.get(str(p["id"])) or {}
+        if is_restricted and ds.get("status") == "out_of_scope":
+            continue
+        p["deploy_status"] = ds
+        filtered_items.append(p)
+    return {"items": filtered_items, "baseline_ssh": sync["baseline_ssh"], "sync_summary": sync["summary"]}
 
 
 @app.get("/api/policies/analyze")

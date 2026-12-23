@@ -1301,27 +1301,55 @@ def add_drop_logs(entries: List[Dict[str, Any]]):
         )
 
 
-def get_drop_stats(hours: int = 24) -> Dict[str, Any]:
+def get_drop_stats(hours: int = 24, host_names: Optional[List[str]] = None) -> Dict[str, Any]:
     since = int(time.time()) - hours * 3600
+    if host_names is not None and len(host_names) == 0:
+        return {"total": 0, "top_ips": [], "top_ports": [], "recent": []}
     with get_conn() as conn:
-        total = conn.execute("SELECT COUNT(*) FROM drop_logs WHERE created_at >= ?", (since,)).fetchone()[0]
-        top_ips = [
-            dict(r) for r in conn.execute(
-                "SELECT src_ip, COUNT(*) AS cnt FROM drop_logs WHERE created_at >= ? GROUP BY src_ip ORDER BY cnt DESC LIMIT 10",
-                (since,),
-            ).fetchall()
-        ]
-        top_ports = [
-            dict(r) for r in conn.execute(
-                "SELECT dst_port, proto, COUNT(*) AS cnt FROM drop_logs WHERE created_at >= ? GROUP BY dst_port, proto ORDER BY cnt DESC LIMIT 10",
-                (since,),
-            ).fetchall()
-        ]
-        recent = [
-            dict(r) for r in conn.execute(
-                "SELECT * FROM drop_logs ORDER BY id DESC LIMIT 30"
-            ).fetchall()
-        ]
+        if host_names is None:
+            total = conn.execute("SELECT COUNT(*) FROM drop_logs WHERE created_at >= ?", (since,)).fetchone()[0]
+            top_ips = [
+                dict(r) for r in conn.execute(
+                    "SELECT src_ip, COUNT(*) AS cnt FROM drop_logs WHERE created_at >= ? GROUP BY src_ip ORDER BY cnt DESC LIMIT 10",
+                    (since,),
+                ).fetchall()
+            ]
+            top_ports = [
+                dict(r) for r in conn.execute(
+                    "SELECT dst_port, proto, COUNT(*) AS cnt FROM drop_logs WHERE created_at >= ? GROUP BY dst_port, proto ORDER BY cnt DESC LIMIT 10",
+                    (since,),
+                ).fetchall()
+            ]
+            recent = [
+                dict(r) for r in conn.execute(
+                    "SELECT * FROM drop_logs ORDER BY id DESC LIMIT 30"
+                ).fetchall()
+            ]
+        else:
+            placeholders = ",".join("?" for _ in host_names)
+            args_since = [since, *host_names]
+            total = conn.execute(
+                f"SELECT COUNT(*) FROM drop_logs WHERE created_at >= ? AND host_name IN ({placeholders})",
+                args_since,
+            ).fetchone()[0]
+            top_ips = [
+                dict(r) for r in conn.execute(
+                    f"SELECT src_ip, COUNT(*) AS cnt FROM drop_logs WHERE created_at >= ? AND host_name IN ({placeholders}) GROUP BY src_ip ORDER BY cnt DESC LIMIT 10",
+                    args_since,
+                ).fetchall()
+            ]
+            top_ports = [
+                dict(r) for r in conn.execute(
+                    f"SELECT dst_port, proto, COUNT(*) AS cnt FROM drop_logs WHERE created_at >= ? AND host_name IN ({placeholders}) GROUP BY dst_port, proto ORDER BY cnt DESC LIMIT 10",
+                    args_since,
+                ).fetchall()
+            ]
+            recent = [
+                dict(r) for r in conn.execute(
+                    f"SELECT * FROM drop_logs WHERE host_name IN ({placeholders}) ORDER BY id DESC LIMIT 30",
+                    list(host_names),
+                ).fetchall()
+            ]
     return {"total": total, "top_ips": top_ips, "top_ports": top_ports, "recent": recent}
 
 
@@ -1431,6 +1459,64 @@ def get_active_blocked_entries(host_name: Optional[str] = None, host_env: Option
             continue
         out.append(d)
     return out
+
+
+def get_active_blocked_ips_by_host(hosts: List[Dict[str, Any]]) -> Dict[str, List[str]]:
+    """Batch version of get_active_blocked_entries returning active (unexpired & unflushed)
+    blocked IPs keyed by host name in a single DB connection.
+    """
+    if not hosts:
+        return {}
+    now = int(time.time())
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT b.ip, b.target, b.created_at FROM block_history b
+            LEFT JOIN tasks t ON b.task_id = t.id
+            WHERE b.expires_at > ? AND (t.status IS NULL OR t.status = 'success')
+            ORDER BY b.id DESC
+            """,
+            (now,),
+        ).fetchall()
+        if not rows:
+            return {h["name"]: [] for h in hosts}
+        reload_tasks = conn.execute(
+            """
+            SELECT target, COALESCE(finished_at, created_at) AS ts FROM tasks
+            WHERE action IN ('apply', 'reconcile', 'remove') AND status = 'success'
+            ORDER BY id DESC LIMIT 100
+            """
+        ).fetchall()
+
+    def _matches(tgt: str, hname: str, henv: str) -> bool:
+        tgt = (tgt or "all").strip()
+        if tgt == "all":
+            return True
+        if henv and tgt == f"env:{henv}":
+            return True
+        return hname in {x.strip() for x in tgt.split(",") if x.strip()}
+
+    result: Dict[str, List[str]] = {}
+    for h in hosts:
+        hname = h["name"]
+        henv = h.get("env_code") or ""
+        last_flush_ts = 0
+        for rt in reload_tasks:
+            if _matches(rt["target"], hname, henv):
+                last_flush_ts = max(last_flush_ts, int(rt["ts"] or 0))
+        ips = []
+        seen = set()
+        for r in rows:
+            if not _matches(r["target"], hname, henv):
+                continue
+            if last_flush_ts and int(r["created_at"] or 0) <= last_flush_ts:
+                continue
+            ip_s = (r["ip"] or "").strip()
+            if ip_s and ip_s not in seen:
+                seen.add(ip_s)
+                ips.append(ip_s)
+        result[hname] = ips
+    return result
 
 
 def list_tasks(limit: int = 50) -> List[Dict[str, Any]]:

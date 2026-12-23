@@ -287,7 +287,21 @@
   failed_when: false
   when: not (fw_check_only | default(false) | bool)
 
+- name: 检查是否存在冲突防火墙服务（firewalld / ufw）
+  ansible.builtin.shell: |
+    out=""
+    for s in firewalld ufw; do
+      if command -v systemctl >/dev/null 2>&1 && [ "$(systemctl is-active "$s" 2>/dev/null || true)" = "active" ]; then
+        out="${out:+$out,}$s"
+      fi
+    done
+    printf '%s' "$out"
+  register: fw_conflict_svcs
+  changed_when: false
+  failed_when: false
+  when: not (fw_check_only | default(false) | bool)
+
 - name: 输出下发哈希标记
   ansible.builtin.debug:
-    msg: "__FW_APPLIED__:{{ inventory_hostname }}:{{ (fw_applied_sha.stdout.split()[0] if fw_applied_sha.rc == 0 and fw_applied_sha.stdout else '') }}"
+    msg: "__FW_APPLIED__:{{ inventory_hostname }}:{{ (fw_applied_sha.stdout.split()[0] if fw_applied_sha.rc == 0 and fw_applied_sha.stdout else '') }}{{ (':CONFLICT=' ~ (fw_conflict_svcs.stdout | trim)) if (fw_conflict_svcs.stdout | default('') | trim | length > 0) else '' }}"
   when: not (fw_check_only | default(false) | bool)
