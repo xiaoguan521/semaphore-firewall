@@ -492,17 +492,14 @@ def analyze_policies() -> Dict[str, Any]:
             if not (proto_cov and port_cov and bool(hi.get("same_env_only")) == bool(lo.get("same_env_only"))):
                 continue
             lo_dirs = _directed_entries(lo)
-            covered = False
-            for h_src, h_dst, h_any in hi_dirs:
-                for l_src, l_dst, l_any in lo_dirs:
-                    if not l_dst or not l_dst.issubset(h_dst):
-                        continue
-                    src_cov = h_any or (not l_any and bool(l_src) and l_src.issubset(h_src) and (hi["src_type"] == "zone") == (lo["src_type"] == "zone"))
-                    if src_cov:
-                        covered = True
-                        break
-                if covered:
-                    break
+            covered = bool(lo_dirs) and all(
+                any(
+                    bool(l_dst) and l_dst.issubset(h_dst)
+                    and (h_any or (not l_any and bool(l_src) and l_src.issubset(h_src) and (hi["src_type"] == "zone") == (lo["src_type"] == "zone")))
+                    for h_src, h_dst, h_any in hi_dirs
+                )
+                for l_src, l_dst, l_any in lo_dirs
+            )
             if covered:
                 reported_pairs.add((hi["id"], lo["id"]))
                 if hi.get("action", "allow") != lo.get("action", "allow"):
@@ -820,6 +817,7 @@ def _extract_audit_data(output: str):
     hits: Dict[int, int] = {}
     drops: List[Dict[str, Any]] = []
     drift_alerts: List[str] = []
+    host_map = {h["name"]: h for h in db.list_hosts(include_secret=False)}
 
     for m in re.finditer(r'__FW_AUDIT__:(\{.*?\})(?:\\n|"|\r?\n)', output):
         raw_json = m.group(1).replace('\\"', '"')
@@ -856,7 +854,6 @@ def _extract_audit_data(output: str):
                 })
 
         # 3. Conflict / true cfg_sha drift health update
-        host_map = {h["name"]: h for h in db.list_hosts(include_secret=False)}
         expected_sha = (host_map.get(hname) or {}).get("applied_cfg_sha", "")
         actual_sha = (data.get("cfg_sha") or "").strip()
         active_other = [s for i, s in enumerate(("firewalld", "ufw")) if i < len(fw_svcs) and fw_svcs[i].strip() == "active"]
@@ -875,8 +872,11 @@ def _extract_audit_data(output: str):
             detail = "fw_managed 表缺少 input 链，规则可能被手工清空或损坏"
             db.update_host_health(hname, "drift", detail)
             drift_alerts.append(f"{hname}: {detail}")
-        elif expected_sha and actual_sha and actual_sha != expected_sha:
-            detail = f"配置文件哈希与上次下发不一致（期望 {expected_sha[:8]} / 实际 {actual_sha[:8]}），可能被手工修改"
+        elif expected_sha and actual_sha != expected_sha:
+            if not actual_sha:
+                detail = "持久化配置文件 /etc/nftables.d/fw_managed.nft 已丢失，重启后规则将失效"
+            else:
+                detail = f"配置文件哈希与上次下发不一致（期望 {expected_sha[:8]} / 实际 {actual_sha[:8]}），可能被手工修改"
             db.update_host_health(hname, "drift", detail)
             drift_alerts.append(f"{hname}: {detail}")
         else:

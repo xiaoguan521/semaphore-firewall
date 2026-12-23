@@ -1112,7 +1112,7 @@ function exportTopoSvg() {
   const a = document.createElement('a'); a.href = url; a.download = `topology-${state.topoMode}-${state.activeTopoTab}.svg`; a.click(); URL.revokeObjectURL(url);
 }
 function selectTopoNode(nodeId) { state.selectedTopoEdge = null; state.selectedTopoNode = state.selectedTopoNode === nodeId ? null : nodeId; applyTopoHighlight(); }
-function selectTopoEdge(src, dst, dir) { const k = `${src}|${dst}|${dir}`; state.selectedTopoNode = null; state.selectedTopoEdge = state.selectedTopoEdge === k ? null : k; applyTopoHighlight(); }
+function selectTopoEdge(src, dst, dir, act = 'allow') { const k = `${src}|${dst}|${dir}|${act}`; state.selectedTopoNode = null; state.selectedTopoEdge = state.selectedTopoEdge === k ? null : k; applyTopoHighlight(); }
 function clearTopoSelection() { state.selectedTopoNode = null; state.selectedTopoEdge = null; applyTopoHighlight(); }
 
 function applyTopoHighlight() {
@@ -1123,24 +1123,26 @@ function applyTopoHighlight() {
   const showLabels = document.getElementById('topo-show-labels')?.checked ?? false;
 
   if (state.selectedTopoEdge) {
-    const [eSrc, eDst, eDir] = state.selectedTopoEdge.split('|');
-    const edgeObj = (state._renderedEdges || []).find((e) => e.src === eSrc && e.dst === eDst && e.direction === eDir);
+    const [eSrc, eDst, eDir, eActRaw] = state.selectedTopoEdge.split('|');
+    const eAct = eActRaw || 'allow';
+    const edgeObj = (state._renderedEdges || []).find((e) => e.src === eSrc && e.dst === eDst && e.direction === eDir && (e.action || 'allow') === eAct);
     if (!edgeObj) { state.selectedTopoEdge = null; return applyTopoHighlight(); }
     const pair = new Set([eSrc, eDst]);
     nodes.forEach((el) => { const id = el.getAttribute('data-node-id'); el.classList.toggle('topo-dim', !pair.has(id)); el.classList.toggle('topo-highlight', pair.has(id)); });
     edges.forEach((el) => {
-      const hit = el.getAttribute('data-src') === eSrc && el.getAttribute('data-dst') === eDst && el.getAttribute('data-dir') === eDir;
+      const hit = el.getAttribute('data-src') === eSrc && el.getAttribute('data-dst') === eDst && el.getAttribute('data-dir') === eDir && (el.getAttribute('data-act') || 'allow') === eAct;
       el.classList.remove('topo-edge-soft'); el.classList.toggle('topo-dim', !hit); el.classList.toggle('topo-highlight', hit);
       el.querySelector('.topo-edge-label')?.classList.toggle('label-hidden', !hit);
     });
     const srcLabel = eSrc.startsWith('__ext__:') ? `外部:${eSrc.replace('__ext__:', '')}` : eSrc;
     document.getElementById('topo-detail-title').textContent = `连线「${srcLabel} ${eDir === 'bidirectional' ? '⇄' : '──▶'} ${eDst}」起作用的规则`;
     const cardsHtml = (edgeObj.policy_details || []).map((d) => {
+      const actBadge = (d.action || 'allow') === 'deny' ? '<span class="badge badge-deny">DENY</span>' : '<span class="badge badge-allow">ALLOW</span>';
       const dirBadge = d.direction === 'bidirectional' ? '<span class="tag tag-purple">双向</span>' : '<span class="tag">单向</span>';
       const portTxt = (d.ports || []).length ? `${String(d.proto || 'tcp').toUpperCase()} : ${d.ports.join(', ')}` : `${String(d.proto || 'any').toUpperCase()} (全部)`;
       const editBtn = d.is_intra ? `<button class="btn btn-default btn-xs" onclick="openEnvModal('${esc(d.env_code || '')}')">调整环境互通</button>` : (d.id != null ? `<button class="btn btn-primary btn-xs" onclick="openPolicyModal(${d.id})">✏️ 编辑此策略</button>` : '');
       const prevBtn = !eDst.startsWith('__ext__:') && state.topoMode === 'host' ? `<button class="btn btn-default btn-xs" onclick="openHostPreview('${esc(eDst)}')">查看 ${esc(eDst)} 规则</button>` : '';
-      return `<div class="edge-rule-card"><div class="edge-rule-main"><div><strong>${esc(d.name)}</strong> ${dirBadge} <code>${esc(portTxt)}</code></div><div class="muted">${esc(d.description || '')}</div></div><div class="ops-cell">${editBtn}${prevBtn}</div></div>`;
+      return `<div class="edge-rule-card"><div class="edge-rule-main"><div>${actBadge} <strong>${esc(d.name)}</strong> ${dirBadge} <code>${esc(portTxt)}</code></div><div class="muted">${esc(d.description || '')}</div></div><div class="ops-cell">${editBtn}${prevBtn}</div></div>`;
     }).join('');
     document.getElementById('topo-detail-body').innerHTML = `<div style="grid-column:1/-1;">${cardsHtml || '<div class="muted">无关联详情</div>'}</div>`;
     detailBox.classList.remove('hidden'); return;
@@ -1202,7 +1204,7 @@ function renderTopology() {
       const s = e.src.startsWith('__ext__:') ? e.src : (nodeToGrp[e.src] || e.src);
       const d = nodeToGrp[e.dst] || e.dst;
       if (s === d) return;
-      const k = `${s}|${d}|${e.direction}`;
+      const k = `${s}|${d}|${e.direction}|${e.action || 'allow'}`;
       if (!eMap[k]) eMap[k] = { ...e, src: s, dst: d, labels: [...e.labels], policies: [...e.policies], policy_details: [...(e.policy_details || [])] };
       else {
         e.labels.forEach((l) => { if (!eMap[k].labels.includes(l)) eMap[k].labels.push(l); });
@@ -1303,7 +1305,8 @@ function renderTopology() {
     else if (e.direction === 'bidirectional') { stroke = '#7c3aed'; me = 'url(#arr-bi)'; ms = 'marker-start="url(#arr-bi)"'; }
     else if (e.cross_env) { stroke = '#ea580c'; me = 'url(#arr-cross)'; }
     const label = (e.labels || []).join(' '); const lw = Math.max(48, label.length * 6.8 + 12);
-    return `<g class="topo-edge-group ${!showLabels && visibleEdges.length > 25 ? 'topo-edge-soft' : ''}" data-src="${esc(e.src)}" data-dst="${esc(e.dst)}" data-dir="${esc(e.direction)}" data-idx="${idx}" onclick="event.stopPropagation(); selectTopoEdge('${esc(e.src)}','${esc(e.dst)}','${esc(e.direction)}')"><path d="${pathD}" fill="none" stroke="transparent" stroke-width="14" stroke-linecap="round"/><path class="edge-visible" d="${pathD}" fill="none" stroke="${stroke}" stroke-width="1.8" ${dash} marker-end="${me}" ${ms}/><g class="topo-edge-label ${showLabels ? '' : 'label-hidden'}"><rect x="${(lx - lw / 2).toFixed(1)}" y="${(ly - 10).toFixed(1)}" width="${lw.toFixed(1)}" height="19" rx="5" fill="#fff" stroke="${stroke}" stroke-width="1"/><text x="${lx.toFixed(1)}" y="${(ly + 3.5).toFixed(1)}" text-anchor="middle" font-size="10.5" font-weight="600" fill="${stroke}">${esc(label)}</text></g></g>`;
+    const eAct = e.action || 'allow';
+    return `<g class="topo-edge-group ${!showLabels && visibleEdges.length > 25 ? 'topo-edge-soft' : ''}" data-src="${esc(e.src)}" data-dst="${esc(e.dst)}" data-dir="${esc(e.direction)}" data-act="${esc(eAct)}" data-idx="${idx}" onclick="event.stopPropagation(); selectTopoEdge('${esc(e.src)}','${esc(e.dst)}','${esc(e.direction)}','${esc(eAct)}')"><path d="${pathD}" fill="none" stroke="transparent" stroke-width="14" stroke-linecap="round"/><path class="edge-visible" d="${pathD}" fill="none" stroke="${stroke}" stroke-width="1.8" ${dash} marker-end="${me}" ${ms}/><g class="topo-edge-label ${showLabels ? '' : 'label-hidden'}"><rect x="${(lx - lw / 2).toFixed(1)}" y="${(ly - 10).toFixed(1)}" width="${lw.toFixed(1)}" height="19" rx="5" fill="#fff" stroke="${stroke}" stroke-width="1"/><text x="${lx.toFixed(1)}" y="${(ly + 3.5).toFixed(1)}" text-anchor="middle" font-size="10.5" font-weight="600" fill="${stroke}">${esc(label)}</text></g></g>`;
   }).join('');
 
   // Optional packet tracer overlay line
