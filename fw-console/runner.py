@@ -651,6 +651,8 @@ def _build_runtime_dir() -> Path:
     keys_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(keys_dir, 0o700)
 
+    hosts = db.list_hosts(include_secret=True)
+    settings = db.get_all_settings()
     strict_hk = settings.get("ssh_host_key_checking", "false").lower() == "true"
     ssh_args = (
         "-o ControlMaster=auto -o ControlPersist=60s"
@@ -671,8 +673,6 @@ def _build_runtime_dir() -> Path:
         encoding="utf-8",
     )
 
-    hosts = db.list_hosts(include_secret=True)
-    settings = db.get_all_settings()
     plan = compile_firewall_plan()
     global_ssh_port = plan["global_ssh_port"]
 
