@@ -1136,6 +1136,51 @@ def list_block_history(limit: int = 50) -> List[Dict[str, Any]]:
     return [dict(r) for r in rows]
 
 
+def get_offline_readiness() -> Dict[str, Any]:
+    with get_conn() as conn:
+        running_tasks = conn.execute("SELECT COUNT(*) FROM tasks WHERE status = 'running'").fetchone()[0]
+        pending_changes = conn.execute("SELECT COUNT(*) FROM change_requests WHERE status IN ('pending', 'approved')").fetchone()[0]
+        total_hosts = conn.execute("SELECT COUNT(*) FROM hosts").fetchone()[0]
+        online_hosts = conn.execute("SELECT COUNT(*) FROM hosts WHERE health_status = 'online'").fetchone()[0]
+        last_apply = conn.execute(
+            "SELECT id, target, status, finished_at FROM tasks WHERE action IN ('apply', 'reconcile') ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    warnings: List[str] = []
+    if running_tasks > 0:
+        warnings.append(f"当前仍有 {running_tasks} 个任务正在执行，请等待完成后再下线！")
+    if pending_changes > 0:
+        warnings.append(f"仍有 {pending_changes} 张待审批/待下发变更单尚未执行。")
+    if total_hosts == 0:
+        warnings.append("尚未纳管任何服务器。")
+    return {
+        "safe_to_stop": running_tasks == 0,
+        "running_tasks": running_tasks,
+        "pending_changes": pending_changes,
+        "total_hosts": total_hosts,
+        "online_hosts": online_hosts,
+        "last_apply": dict(last_apply) if last_apply else None,
+        "warnings": warnings,
+    }
+
+
+def create_sqlite_backup_bytes() -> bytes:
+    """Create a consistent SQLite online backup without stopping the server."""
+    import tempfile
+    with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tf:
+        tmp_path = Path(tf.name)
+    try:
+        src = sqlite3.connect(str(DB_PATH), timeout=30)
+        dst = sqlite3.connect(str(tmp_path), timeout=30)
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+            src.close()
+        return tmp_path.read_bytes()
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
 # --- Discovered Links (Auto-Probe) ---
 def save_discovered_links(links: List[Dict[str, Any]]):
     if not links:

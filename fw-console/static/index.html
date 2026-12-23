@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>防火墙集中管理控制台</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261223c" />
+  <link rel="stylesheet" href="/static/style.css?v=20261223d" />
 </head>
 <body>
   <!-- 登录页 -->
@@ -73,6 +73,20 @@
         </div>
 
         <div id="dash-kpis" class="kpi-grid"></div>
+
+        <!-- 按需启停 / 离场托管栏 -->
+        <div class="card" id="offline-mode-card">
+          <div class="settings-row">
+            <div>
+              <strong>🛑 按需运行 / 离场托管模式</strong>
+              <div class="muted" id="offline-status-text">规则已固化在各服务器 <code>fw-managed.service</code> 中，下线本控制台不影响现场防护；下次需要调整时再启动即可。</div>
+            </div>
+            <div class="settings-controls">
+              <button class="btn btn-default btn-sm" onclick="runTask('audit', 'all')">🔎 恢复上线只读巡检</button>
+              <button class="btn btn-default btn-sm" onclick="checkOfflineAndExport()">📦 安全下线检查 & 导出备份</button>
+            </div>
+          </div>
+        </div>
 
         <div class="dash-grid-2">
           <div class="card">
@@ -821,6 +835,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=20261223c"></script>
+  <script src="/static/app.js?v=20261223d"></script>
 </body>
 </html>

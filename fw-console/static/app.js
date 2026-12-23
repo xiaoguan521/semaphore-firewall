@@ -194,6 +194,29 @@ function renderDashboard() {
   document.getElementById('alert-webhook').value = state.settings.alert_webhook_url || '';
 }
 
+async function checkOfflineAndExport() {
+  try {
+    const st = await api('/api/offline/status');
+    const lines = [
+      `纳管服务器：${st.total_hosts} 台（在线 ${st.online_hosts} 台）`,
+      `正在执行任务：${st.running_tasks} 个`,
+      `未执行变更单：${st.pending_changes} 张`,
+    ];
+    if (st.warnings && st.warnings.length) {
+      lines.push('', '⚠️ 注意：', ...st.warnings.map((w) => `- ${w}`));
+    } else {
+      lines.push('', '✅ 当前没有运行中的任务，可以安全下线控制台（docker compose down）。');
+    }
+    lines.push('', '是否立即下载数据库一致性备份文件（.db）？', '提醒：同时请单独保管好 .env 文件里的加密密钥。');
+    if (confirm(lines.join('\n'))) {
+      window.location.href = '/api/backup/export';
+      toast('已开始下载备份文件，完成后即可安全执行 docker compose down');
+    }
+  } catch (e) {
+    toast(e.message);
+  }
+}
+
 async function saveAlertSettings() {
   await api('/api/settings', {
     method: 'PUT',

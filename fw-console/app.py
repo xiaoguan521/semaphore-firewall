@@ -240,6 +240,24 @@ def ping():
     return {"ok": True}
 
 
+# --- Offline / On-Demand Mode (安全下线与冷启动恢复) ---
+@app.get("/api/offline/status")
+def api_offline_status(_: Dict[str, Any] = Depends(require_auth)):
+    return db.get_offline_readiness()
+
+
+@app.get("/api/backup/export")
+def api_backup_export(user: Dict[str, Any] = Depends(require_roles("admin"))):
+    raw = db.create_sqlite_backup_bytes()
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    db.add_audit_log(user["username"], user["role"], "export_backup", "database", "sqlite", f"导出离场数据库备份 ({len(raw)} bytes)")
+    return Response(
+        content=raw,
+        media_type="application/octet-stream",
+        headers={"Content-Disposition": f'attachment; filename="fw-console-backup-{ts}.db"'},
+    )
+
+
 @app.post("/api/auth/login")
 def login(req: LoginReq, response: Response):
     u = db.get_user_by_username(req.username.strip())
