@@ -752,10 +752,6 @@ def _build_runtime_dir() -> Path:
             key_file.write_text(kc, encoding="utf-8")
             os.chmod(key_file, 0o600)
             parts.append(f"ansible_ssh_private_key_file={key_file}")
-        elif h["auth_type"] == "password" and h.get("secret"):
-            escaped = h["secret"].replace("'", "'\"'\"'")
-            parts.append(f"ansible_password='{escaped}'")
-            parts.append(f"ansible_become_password='{escaped}'")
         host_lines.append(" ".join(parts))
         env_groups.setdefault(f"env_{_slug(h['env_code'])}", []).append(hname)
 
@@ -770,12 +766,15 @@ def _build_runtime_dir() -> Path:
             for r in plan["per_host_rules"].get(hname, [])
         ]
         hv: Dict[str, Any] = {"fw_host_rules": clean_rules}
+        if h["auth_type"] == "password" and h.get("secret"):
+            hv["ansible_password"] = h["secret"]
+            hv["ansible_become_password"] = h["secret"]
         if int(h["ssh_port"]) != global_ssh_port:
             hv["ansible_port"] = int(h["ssh_port"])
             hv["fw_ssh_port"] = int(h["ssh_port"])
-        (host_vars_dir / f"{hname}.yml").write_text(
-            yaml.safe_dump(hv, allow_unicode=True, sort_keys=False), encoding="utf-8"
-        )
+        hv_file = host_vars_dir / f"{hname}.yml"
+        hv_file.write_text(yaml.safe_dump(hv, allow_unicode=True, sort_keys=False), encoding="utf-8")
+        os.chmod(hv_file, 0o600)
 
     ini_sections = ["\n".join(host_lines)]
     for gname, members in env_groups.items():

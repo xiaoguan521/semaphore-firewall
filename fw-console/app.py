@@ -654,10 +654,15 @@ def api_my_ip(_: Dict[str, Any] = Depends(require_auth)):
 # --- Tasks & Block IP ---
 @app.post("/api/tasks/run")
 def api_run_task(req: RunTaskReq, user: Dict[str, Any] = Depends(require_auth)):
-    if req.action in ("apply", "reconcile", "block_ip") and user["role"] not in ("admin", "operator"):
-        raise HTTPException(status_code=403, detail="当前角色无权执行下发或封禁操作")
+    if req.action in ("apply", "reconcile", "block_ip", "discover", "check", "audit", "probe_topo") and user["role"] not in ("admin", "operator"):
+        raise HTTPException(status_code=403, detail="当前角色无权执行下发、探测或封禁操作")
     if req.action == "remove" and user["role"] != "admin":
         raise HTTPException(status_code=403, detail="仅管理员可执行一键撤回防火墙规则表操作")
+    # Reject flag-like target values to prevent Ansible option injection
+    clean_target = (req.target or "all").strip()
+    if not clean_target or clean_target.startswith("-"):
+        raise HTTPException(status_code=400, detail="非法的目标参数")
+    req.target = clean_target
     # Check env-level RBAC permission (supports env:xxx, single host, or comma-separated hosts)
     all_hosts = db.list_hosts()
     if req.target.startswith("env:") and not _env_allowed(user, req.target[4:]):
@@ -670,7 +675,7 @@ def api_run_task(req: RunTaskReq, user: Dict[str, Any] = Depends(require_auth)):
                 raise HTTPException(status_code=403, detail=f"当前账号无权操作环境 {h['env_code']} 的主机 {h['name']}")
     # Production approval gate
     settings = db.get_all_settings()
-    if req.action == "apply" and settings.get("require_approval_prod", "false").lower() == "true":
+    if req.action in ("apply", "reconcile") and settings.get("require_approval_prod", "false").lower() == "true":
         hits_prod = (
             req.target == "all"
             or req.target == "env:prod"
@@ -759,6 +764,15 @@ def api_create_user(req: UserCreateReq, user: Dict[str, Any] = Depends(require_r
 
 @app.put("/api/users/{user_id}")
 def api_update_user(user_id: int, req: UserUpdateReq, user: Dict[str, Any] = Depends(require_roles("admin"))):
+    if req.role not in ("admin", "operator", "viewer", "auditor"):
+        raise HTTPException(status_code=400, detail="非法角色")
+    all_users = db.list_users()
+    target_u = next((x for x in all_users if x["id"] == user_id), None)
+    if not target_u:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    other_active_admins = [x for x in all_users if x["id"] != user_id and x["role"] == "admin" and x["enabled"]]
+    if target_u["role"] == "admin" and (req.role != "admin" or not req.enabled) and not other_active_admins:
+        raise HTTPException(status_code=400, detail="不能降权或禁用最后一个启用的管理员账号")
     db.update_user(user_id, req.display_name, req.role, req.allowed_envs, req.enabled, req.password)
     db.add_audit_log(user["username"], user["role"], "update_user", "user", str(user_id), f"更新用户 #{user_id} 角色={req.role} 启用={req.enabled}")
     return {"ok": True}
@@ -766,6 +780,13 @@ def api_update_user(user_id: int, req: UserUpdateReq, user: Dict[str, Any] = Dep
 
 @app.delete("/api/users/{user_id}")
 def api_delete_user(user_id: int, user: Dict[str, Any] = Depends(require_roles("admin"))):
+    all_users = db.list_users()
+    target_u = next((x for x in all_users if x["id"] == user_id), None)
+    if not target_u:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    other_active_admins = [x for x in all_users if x["id"] != user_id and x["role"] == "admin" and x["enabled"]]
+    if target_u["role"] == "admin" and not other_active_admins:
+        raise HTTPException(status_code=400, detail="不能删除最后一个启用的管理员账号")
     db.delete_user(user_id)
     db.add_audit_log(user["username"], user["role"], "delete_user", "user", str(user_id), f"删除用户 #{user_id}")
     return {"ok": True}

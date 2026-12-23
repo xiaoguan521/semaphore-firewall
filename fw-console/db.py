@@ -895,6 +895,7 @@ def export_config_state() -> Dict[str, Any]:
         "environments": list_environments(),
         "zones": list_zones(),
         "policies": list_policies(),
+        "fw_default_policy": get_all_settings().get("fw_default_policy", "accept"),
     }
 
 
@@ -965,6 +966,11 @@ def restore_snapshot(snapshot_id: int):
                     description=excluded.description, updated_at=excluded.updated_at
                 """,
                 (z["name"], z.get("label", z["name"]), json.dumps(z.get("cidrs", []), ensure_ascii=False), z.get("description", ""), now),
+            )
+        if data.get("fw_default_policy") in ("accept", "drop"):
+            conn.execute(
+                "INSERT INTO settings(key, value) VALUES ('fw_default_policy', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (data["fw_default_policy"],),
             )
 
 
