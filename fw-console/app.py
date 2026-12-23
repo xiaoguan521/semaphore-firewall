@@ -706,6 +706,16 @@ def api_get_task(task_id: int, _: Dict[str, Any] = Depends(require_auth)):
     return t
 
 
+@app.post("/api/tasks/{task_id}/stop")
+def api_stop_task(task_id: int, user: Dict[str, Any] = Depends(require_roles("admin", "operator"))):
+    t = db.get_task(task_id)
+    if not t:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    ok = runner.stop_task(task_id)
+    db.add_audit_log(user["username"], user["role"], "stop_task", "task", str(task_id), f"手动停止任务 #{task_id} ({t['action']} {t['target']})")
+    return {"ok": ok}
+
+
 @app.get("/api/block-history")
 def api_block_history(_: Dict[str, Any] = Depends(require_auth)):
     return {"items": db.list_block_history()}

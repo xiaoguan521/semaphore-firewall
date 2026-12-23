@@ -4,6 +4,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -17,6 +18,9 @@ import db
 
 ANSIBLE_SRC_DIR = Path(os.environ.get("FW_ANSIBLE_DIR", "/app/ansible-firewall"))
 _RUN_LOCK = threading.Lock()
+_ACTIVE_PROCS: Dict[int, subprocess.Popen] = {}
+_STOPPED_TASKS: Set[int] = set()
+_PROCS_LOCK = threading.Lock()
 
 ACTION_PLAYBOOK = {
     "discover": "playbooks/discover.yml",
@@ -849,6 +853,30 @@ def _extract_probe_data(output: str):
     return len(links)
 
 
+def stop_task(task_id: int) -> bool:
+    """Terminate a running ansible-playbook task (and its child SSH process group)."""
+    with _PROCS_LOCK:
+        _STOPPED_TASKS.add(task_id)
+        proc = _ACTIVE_PROCS.get(task_id)
+    if proc and proc.poll() is None:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        except Exception:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        db.append_task_output(task_id, "\n>>> 已收到停止指令，正在终止当前任务进程组...\n")
+        return True
+    # Task might still be queued or already finished
+    t = db.get_task(task_id)
+    if t and t["status"] == "running":
+        db.append_task_output(task_id, "\n>>> 已收到停止指令，任务已取消。\n")
+        db.finish_task(task_id, "failed", "手动停止")
+        return True
+    return False
+
+
 def start_task(action: str, target: str = "all", params: Optional[Dict[str, Any]] = None, triggered_by: str = "manual") -> int:
     if action not in ACTION_PLAYBOOK:
         raise ValueError(f"Unsupported action: {action}")
@@ -907,6 +935,13 @@ def _execute_task(task_id: int, action: str, target: str, params: Dict[str, Any]
                 db.finish_task(task_id, "failed", "尚未添加任何服务器")
                 return
 
+            with _PROCS_LOCK:
+                if task_id in _STOPPED_TASKS:
+                    _STOPPED_TASKS.discard(task_id)
+                    db.append_task_output(task_id, "\n>>> 任务在启动前已被手动取消。\n")
+                    db.finish_task(task_id, "failed", "手动停止")
+                    return
+
             workdir = _build_runtime_dir()
             cmd = ["ansible-playbook", ACTION_PLAYBOOK[action]]
             if action == "probe_topo":
@@ -946,7 +981,13 @@ def _execute_task(task_id: int, action: str, target: str, params: Dict[str, Any]
             env = os.environ.copy()
             env["ANSIBLE_HOST_KEY_CHECKING"] = "True" if strict_hk else "False"
             env["PYTHONUNBUFFERED"] = "1"
-            proc = subprocess.Popen(cmd, cwd=str(workdir), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+            proc = subprocess.Popen(
+                cmd, cwd=str(workdir), env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, bufsize=1, preexec_fn=os.setsid,
+            )
+            with _PROCS_LOCK:
+                _ACTIVE_PROCS[task_id] = proc
             assert proc.stdout is not None
             buf: List[str] = []
             for line in proc.stdout:
@@ -959,8 +1000,17 @@ def _execute_task(task_id: int, action: str, target: str, params: Dict[str, Any]
                 db.append_task_output(task_id, "".join(buf))
             rc = proc.wait()
 
+            with _PROCS_LOCK:
+                _ACTIVE_PROCS.pop(task_id, None)
+                was_stopped = task_id in _STOPPED_TASKS
+                _STOPPED_TASKS.discard(task_id)
+
             text_out = "".join(full_output)
             found_links = 0
+            if was_stopped:
+                db.append_task_output(task_id, "\n>>> 任务已被手动停止\n")
+                db.finish_task(task_id, "failed", "手动停止")
+                return
             if action == "discover":
                 _extract_discover_summary(text_out)
             elif action == "audit":
@@ -982,5 +1032,7 @@ def _execute_task(task_id: int, action: str, target: str, params: Dict[str, Any]
         db.append_task_output(task_id, f"\n[系统异常] {exc}\n")
         db.finish_task(task_id, "failed", f"系统异常: {exc}")
     finally:
+        with _PROCS_LOCK:
+            _ACTIVE_PROCS.pop(task_id, None)
         if workdir and workdir.exists():
             shutil.rmtree(workdir, ignore_errors=True)

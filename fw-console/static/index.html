@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>防火墙集中管理控制台</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261223d" />
+  <link rel="stylesheet" href="/static/style.css?v=20261223e" />
 </head>
 <body>
   <!-- 登录页 -->
@@ -786,7 +786,10 @@
     <div class="drawer-panel">
       <div class="drawer-header">
         <div><h3 id="log-title">任务日志</h3><span id="log-status-badge" class="badge">running</span></div>
-        <button class="close-btn" onclick="closeLogDrawer()">×</button>
+        <div style="display:flex; align-items:center; gap:10px;">
+          <button id="log-stop-btn" class="btn btn-danger btn-xs hidden" onclick="stopCurrentTask()">⏹️ 停止任务</button>
+          <button class="close-btn" onclick="closeLogDrawer()">×</button>
+        </div>
       </div>
       <pre id="log-output" class="terminal"></pre>
     </div>
@@ -835,6 +838,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=20261223d"></script>
+  <script src="/static/app.js?v=20261223e"></script>
 </body>
 </html>

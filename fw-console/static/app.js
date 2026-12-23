@@ -842,7 +842,10 @@ function renderTasksPage() {
   const empty = document.getElementById('tasks-empty');
   if (!state.tasks.length) { tbody.innerHTML = ''; empty.classList.remove('hidden'); return; }
   empty.classList.add('hidden');
-  tbody.innerHTML = state.tasks.map((t) => `<tr><td>#${t.id}</td><td>${ACTION_LABELS[t.action] || esc(t.action)}</td><td>${esc(t.target)}</td><td>${esc(t.triggered_by)}</td><td><span class="badge badge-${t.status}">${STATUS_LABELS[t.status] || t.status}</span></td><td><span class="muted">${esc(t.summary || '-')}</span></td><td>${fmtTime(t.created_at)}</td><td>${t.finished_at ? Math.max(1, t.finished_at - t.created_at) + 's' : '运行中'}</td><td><button class="btn btn-default btn-xs" onclick="openLogDrawer(${t.id})">查看日志</button></td></tr>`).join('');
+  tbody.innerHTML = state.tasks.map((t) => {
+    const stopBtn = t.status === 'running' ? `<button class="btn btn-danger btn-xs" onclick="stopTask(${t.id})">停止</button>` : '';
+    return `<tr><td>#${t.id}</td><td>${ACTION_LABELS[t.action] || esc(t.action)}</td><td>${esc(t.target)}</td><td>${esc(t.triggered_by)}</td><td><span class="badge badge-${t.status}">${STATUS_LABELS[t.status] || t.status}</span></td><td><span class="muted">${esc(t.summary || '-')}</span></td><td>${fmtTime(t.created_at)}</td><td>${t.finished_at ? Math.max(1, t.finished_at - t.created_at) + 's' : '运行中'}</td><td><div class="ops-cell">${stopBtn}<button class="btn btn-default btn-xs" onclick="openLogDrawer(${t.id})">查看日志</button></div></td></tr>`;
+  }).join('');
 }
 
 async function saveSettings() {
@@ -1237,13 +1240,28 @@ function confirmApply(target) {
 async function runTask(action, target = 'all', params = {}) {
   try { const { task_id } = await api('/api/tasks/run', { method: 'POST', body: JSON.stringify({ action, target, params }) }); openLogDrawer(task_id); await loadAll(); } catch (e) { toast(e.message); }
 }
+async function stopTask(taskId) {
+  if (!confirm(`确定强制停止任务 #${taskId} 吗？\n\n已武装了定时回滚的节点若尚未完成验证，将在 180 秒后自动恢复旧规则。`)) return;
+  try {
+    await api(`/api/tasks/${taskId}/stop`, { method: 'POST' });
+    toast(`已发送停止指令：任务 #${taskId}`);
+    await loadAll();
+  } catch (e) { toast(e.message); }
+}
+
+function stopCurrentTask() {
+  if (state._currentLogTaskId) stopTask(state._currentLogTaskId);
+}
+
 async function openLogDrawer(taskId) {
+  state._currentLogTaskId = taskId;
   document.getElementById('log-drawer').classList.remove('hidden'); clearInterval(state.logPollTimer);
   const poll = async () => {
     try {
       const t = await api(`/api/tasks/${taskId}`);
       document.getElementById('log-title').textContent = `任务 #${t.id} · ${ACTION_LABELS[t.action] || t.action} (${t.target})`;
       const b = document.getElementById('log-status-badge'); b.className = `badge badge-${t.status}`; b.textContent = STATUS_LABELS[t.status] || t.status;
+      document.getElementById('log-stop-btn')?.classList.toggle('hidden', t.status !== 'running');
       const pre = document.getElementById('log-output'); pre.textContent = t.output || '等待输出...'; pre.scrollTop = pre.scrollHeight;
       if (t.status !== 'running') { clearInterval(state.logPollTimer); await loadAll(); }
     } catch { clearInterval(state.logPollTimer); }
