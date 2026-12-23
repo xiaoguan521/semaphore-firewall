@@ -33,10 +33,16 @@ jobs:
 
       - name: Ansible playbook syntax check
         run: |
-          for pb in playbooks/discover.yml playbooks/check.yml playbooks/apply.yml playbooks/block-ip.yml playbooks/audit.yml; do
+          for pb in playbooks/*.yml; do
             echo "=== syntax-check: $pb ==="
             ansible-playbook -i inventory/hosts.ini.example "$pb" --syntax-check
           done
+
+      - name: Run fw-console unit tests
+        working-directory: .
+        run: |
+          python3 -m pip install --break-system-packages -r fw-console/requirements.txt
+          python3 -m unittest fw-console/tests/test_core.py -v
 
       - name: Run check.yml on localhost across role combinations (with real nft -c -f)
         run: |
@@ -311,6 +317,7 @@ jobs:
               - 10.244.0.0/16
             service_cidr:
               - 10.96.0.0/12
+          fw_default_policy: drop
           fw_rollback_seconds: 10
           fw_host_rules:
             - name: allow-8080-from-runner
@@ -331,6 +338,7 @@ jobs:
               - 10.244.0.0/16
             service_cidr:
               - 10.96.0.0/12
+          fw_default_policy: drop
           fw_rollback_seconds: 20
           fw_host_rules:
             - name: allow-8080-from-runner
