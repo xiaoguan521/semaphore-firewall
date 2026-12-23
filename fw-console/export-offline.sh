@@ -14,7 +14,7 @@ mkdir -p "$OUT_DIR"
 
 if [[ -n "$TARGET_PLATFORM" ]]; then
   echo ">>> 构建目标平台镜像: $TARGET_PLATFORM"
-  docker buildx build --platform "$TARGET_PLATFORM" -t fw-console:local --load ./fw-console
+  docker buildx build --platform "$TARGET_PLATFORM" -t fw-console:local -f ./fw-console/Dockerfile --load .
   ARCH_TAG="${TARGET_PLATFORM//\//-}"
 else
   ARCH_TAG="$(docker image inspect fw-console:local --format '{{.Os}}-{{.Architecture}}')"
@@ -30,7 +30,6 @@ echo ">>> 复制编排文件与文档 ..."
 cp compose.fw-console.yaml "$STAGE_DIR/"
 cp .env.example "$STAGE_DIR/"
 cp README-内网部署.md "$STAGE_DIR/"
-cp -R ansible-firewall "$STAGE_DIR/"
 if [[ -f servers-3envs-45hosts.csv ]]; then
   cp servers-3envs-45hosts.csv "$STAGE_DIR/"
 fi

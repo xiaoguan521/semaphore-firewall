@@ -1,147 +1,148 @@
-# 防火墙集中管理控制台（fw-console）内网离线部署与验证手册
+# 防火墙集中管理控制台（fw-console）内网部署手册（单文件版）
 
-本手册面向内网/信创（银河麒麟 V10 ARM64 / x86_64）现场部署与实测，包含离线打包、安全配置、HTTPS 反代、分阶段验证清单及备份恢复。
+只需按本文件从上到下执行即可，无需来回翻其他文档。
 
----
-
-## 1. 当前镜像信息与目录结构
-
-需要拷贝到内网管理机的文件：
-
-```text
-semaphore-firewall/
-├── compose.fw-console.yaml      ← 控制台单容器编排（内置 ansible-core 2.16.14，兼容麒麟 Python 3.7）
-├── .env.example                 ← 环境变量模板（内网复制为 .env）
-├── ansible-firewall/            ← 防火墙 Playbook 与 nftables 角色（挂载只读）
-├── fw-console/                  ← 控制台源码与 Dockerfile（内网可离线重新 build）
-├── servers-3envs-45hosts.csv    ← 3 环境 × 15 台示例导入模板
-└── README-内网部署.md            ← 本手册
-```
+- **内网镜像**：`harbor.sjgjj.cn:10443/firewall/fw-console:latest`（Docker 拉取时不加 `https://` 前缀）
+- **只需 1 个容器**：已内置后端、纯中文前端、`ansible-core 2.16.14`（兼容麒麟 V10 Python 3.7）、`openssh-client`、`sshpass` 和 SQLite，**不再需要 `semaphoreui/semaphore` 和数据库容器**。
 
 ---
 
-## 2. 导出离线镜像包（在有网机器上执行）
+## 一、同步镜像到内网 Harbor（如已推送可跳过）
 
-> **注意 CPU 架构匹配**：导出前先确认内网管理机是 `x86_64 (amd64)` 还是 `aarch64 (arm64)`（在管理机上跑 `uname -m`）。
-
-项目已提供一键打包脚本 [export-offline.sh](file:///Users/youyou/Downloads/semaphore-firewall/fw-console/export-offline.sh)：
+在同时能访问 GHCR 和内网 Harbor 的机器上执行：
 
 ```bash
-# 与本机架构一致（例如 Mac M 系列 → 华为云/飞腾/鲲鹏 ARM64 管理机）
-chmod +x fw-console/export-offline.sh
-./fw-console/export-offline.sh
-
-# 若内网管理机是 x86_64（amd64），交叉构建并导出
-./fw-console/export-offline.sh linux/amd64
+docker pull ghcr.io/xiaoguan521/fw-console:latest
+docker tag ghcr.io/xiaoguan521/fw-console:latest harbor.sjgjj.cn:10443/firewall/fw-console:latest
+docker push harbor.sjgjj.cn:10443/firewall/fw-console:latest
 ```
-
-脚本会在 `dist/` 目录生成离线压缩包 `fw-console-offline-<arch>.tar.gz`（包含镜像 tar、`compose.fw-console.yaml`、`.env.example`、`ansible-firewall/` 和本手册）。
 
 ---
 
-## 3. 内网管理机启动步骤
+## 二、内网管理机一键部署
 
-将离线包拷贝到内网管理机（如 `/opt/fw-console`）：
+无需拷贝任何额外目录（`ansible-firewall/` 已内置在镜像中），直接复制下面整段命令到管理机执行即可完成 **拉镜像 → 生成 `.env` → 写 `compose.yaml` → 启动 → 健康检查**：
 
 ```bash
-mkdir -p /opt/fw-console && cd /opt/fw-console
-tar -xzf fw-console-offline-*.tar.gz
+mkdir -p /opt/fw-console/data/fw-console && cd /opt/fw-console
 
-# 1. 导入镜像
-docker load -i fw-console.tar
+# 1. 拉取内网 Harbor 镜像
+docker pull harbor.sjgjj.cn:10443/firewall/fw-console:latest
 
-# 2. 生成并配置 .env（切勿提交 Git）
-cp .env.example .env
-head -c32 /dev/urandom | base64   # 复制输出填入 SEMAPHORE_ACCESS_KEY_ENCRYPTION
-vi .env                           # 设置强密码 SEMAPHORE_ADMIN_PASSWORD 和上面生成的密钥
-chmod 600 .env
+# 2. 生成 .env（首次执行自动生成强密码与 32 字节加密密钥；已存在则不覆盖）
+if [ ! -f .env ]; then
+  ADMIN_PASS=$(openssl rand -base64 18 | tr -dc 'A-Za-z0-9' | head -c 20)
+  ENC_KEY=$(head -c32 /dev/urandom | base64)
+  cat > .env <<EOF
+SEMAPHORE_ADMIN=admin
+SEMAPHORE_ADMIN_PASSWORD=${ADMIN_PASS}
+SEMAPHORE_ACCESS_KEY_ENCRYPTION=${ENC_KEY}
+EOF
+  chmod 600 .env
+  echo ">>> 已生成管理员密码: ${ADMIN_PASS}  （请妥善保存，也保存在 /opt/fw-console/.env）"
+fi
 
-# 3. 启动（只绑本机 127.0.0.1:3001，默认不裸露公网）
-mkdir -p data/fw-console
-docker compose -f compose.fw-console.yaml up -d
+# 3. 写入单容器 compose.yaml
+cat > compose.yaml <<'EOF'
+services:
+  fw-console:
+    image: harbor.sjgjj.cn:10443/firewall/fw-console:latest
+    container_name: fw-console
+    restart: unless-stopped
+    ports:
+      # 默认只绑本机回环；对外请走 SSH 隧道或 HTTPS 反向代理，不要裸露 HTTP
+      - "127.0.0.1:3001:8080"
+    volumes:
+      - ./data/fw-console:/app/data
+    environment:
+      TZ: Asia/Shanghai
+      SEMAPHORE_ADMIN: ${SEMAPHORE_ADMIN:-admin}
+      SEMAPHORE_ADMIN_PASSWORD: ${SEMAPHORE_ADMIN_PASSWORD:?set SEMAPHORE_ADMIN_PASSWORD in .env}
+      SEMAPHORE_ACCESS_KEY_ENCRYPTION: ${SEMAPHORE_ACCESS_KEY_ENCRYPTION:?set SEMAPHORE_ACCESS_KEY_ENCRYPTION in .env}
+      FW_DATA_DIR: /app/data
+      FW_ANSIBLE_DIR: /app/ansible-firewall
+EOF
 
-# 4. 检查运行状态
-docker logs --tail=30 fw-console
-curl -sS http://127.0.0.1:3001/api/ping   # 期望返回 {"ok":true}
+# 4. 启动并验证
+docker compose up -d
+sleep 2
+curl -sS http://127.0.0.1:3001/api/ping && echo ""
 ```
 
-> 若管理机端口 `3001` 已被占用，修改 `compose.fw-console.yaml` 中的 `"127.0.0.1:3001:8080"` 即可。
+看到 `{"ok":true}` 即部署成功。
 
 ---
 
-## 4. 对外安全访问（二选一，勿裸露 HTTP）
+## 三、访问控制台（二选一）
 
-### 方式 A：SSH 隧道（临时验证推荐）
-```bash
-ssh -L 3001:127.0.0.1:3001 root@<内网管理机IP>
-# 然后本地浏览器访问 http://127.0.0.1:3001
-```
+1. **临时验证（SSH 隧道，最简单）**：
+   ```bash
+   ssh -L 3001:127.0.0.1:3001 root@<内网管理机IP>
+   ```
+   本地浏览器打开 `http://127.0.0.1:3001`，用 `admin` 和 `/opt/fw-console/.env` 里的 `SEMAPHORE_ADMIN_PASSWORD` 登录。
 
-### 方式 B：Nginx / Caddy HTTPS 反向代理（正式多人使用推荐）
-Caddy 示例：
-```caddyfile
-fw.example.internal {
-    reverse_proxy 127.0.0.1:3001
-}
-```
-Nginx 示例（关键片段）：
-```nginx
-location / {
-    proxy_pass http://127.0.0.1:3001;
-    proxy_set_header Host $host;
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-    proxy_set_header X-Forwarded-Proto $scheme;
-}
-```
+2. **正式多人访问（HTTPS 反向代理）**：
+   - Caddy 示例：
+     ```caddyfile
+     fw.sjgjj.cn {
+         reverse_proxy 127.0.0.1:3001
+     }
+     ```
+   - Nginx 示例：
+     ```nginx
+     location / {
+         proxy_pass http://127.0.0.1:3001;
+         proxy_set_header Host $host;
+         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+         proxy_set_header X-Forwarded-Proto $scheme;
+     }
+     ```
 
 ---
 
-## 5. 内网真机验证顺序（上线门槛，勿跳步）
+## 四、首次登录后的真机验证流程（按顺序，勿跳步）
 
-登录控制台后，严格按以下顺序操作：
-
-1. **填好 `mgmt_net` 管理网段**（**「🌐 外部地址簿」**）：
-   - 必须包含 **管理机连各被管服务器时的源 IP / 办公网段**，否则下发后 SSH 会失联并触发 180 秒自动回滚。
-2. **导入 1–2 台非生产测试机**（**「🖥️ 服务器管理」**）：
-   - 建议先测 1 台 **银河麒麟 V10（ARM64 / `nftables v0.9.6`）**。
-3. **只读摸底**：
-   - 点 **`摸底`**，确认 SSH 连通、Python 3.7 可执行、`nft` 版本及 **`firewalld` / `ufw` 状态**。
-   - ⚠️ **如果目标机 `firewalld` 是 `active`**：先执行 `firewall-cmd --list-all` 记录现有放行端口，确认迁移到本控制台策略后，再在测试机停用 `firewalld`（`systemctl disable --now firewalld`），避免双重 DROP 拦截。
-4. **自探测互通关系**（推荐）：
-   - 导入一批机器后点 **`📡 自探测互通关系`**（只读 `ss` 活跃连接 + 常用端口 0.4s 轻量探测）。
-   - 点 **`✨ 待确认连接`**，核对后勾选 **「一键转为放行策略」**，切到 **「🗺️ 连通拓扑图」** 用 **按业务层聚合 / 路径仿真 / 点击连线** 检查。
-5. **只读检查（diff）**：
-   - 点 **`检查(diff)`**，确认 `nft -c -f` 语法校验通过（重点确认麒麟 V10 `nft v0.9.6` 对 `counter accept` / `counter drop` 无报错）。
-6. **单机下发 + 回滚救 SSH 演练（最关键）**：
-   - 确认该测试机有 **VNC / 带外控制台救援通道**；
-   - 点单机 **`下发`**，验新开 SSH、业务端口通断；
+1. **填写管理网段 `mgmt_net`**：进入 **「🌐 外部地址簿」** → 编辑 `mgmt_net`，填入 **管理机连被管服务器时的源 IP / 办公网段**（如 `10.x.x.x/32`）。不填对会导致下发后 SSH 失联并触发 180 秒自动回滚。
+2. **导入测试机**：进入 **「🖥️ 服务器管理」**，先添加或 CSV 批量导入 1–2 台非生产测试机（推荐含 1 台麒麟 V10）。
+   - **账号说明**：不需要必须用 `root`，**普通账号 + `sudo` 权限即可**（密码登录会自动复用登录密码提权；私钥登录推荐专用账号 `fwops` + `NOPASSWD:ALL`）。
+3. **只读摸底**：点 **`摸底`**，确认 SSH、Python、`nft` 版本以及 **`firewalld` / `ufw` 状态**。
+   - ⚠️ **麒麟 V10 注意**：若 `firewalld` 为 `active`，先用 `firewall-cmd --list-all` 记录现有放行端口，迁移到本控制台策略后再停用 `firewalld`（`systemctl disable --now firewalld`），避免双重 DROP 拦截。
+4. **自探测互通关系**：导入一批机器后点 **`📡 自探测互通关系`**（只读 `ss` 活跃连接 + 常用端口 0.4s 轻量探测）→ 点 **`✨ 待确认连接`** → 勾选确认后 **「一键转为放行策略」** → 到 **「🗺️ 连通拓扑图」** 核对（支持分层聚合、拖拽、点击连线直达编辑、路径仿真）。
+5. **只读检查（diff）**：点 **`检查(diff)`**，确认 `nft -c -f` 语法校验通过。
+6. **单机下发 + 180s 回滚演练（上线门槛）**：
+   - 确认测试机有 **VNC / 带外救援通道**；
+   - 点单机 **`下发`**，验证新开 SSH 与业务端口通断；
    - **故意改错 `mgmt_net` 再下发一次，亲眼确认 180 秒自动回滚救回 SSH 并恢复配置文件**。
-7. **审计与安全看板闭环**：
-   - 跑一次 **`🔎 全量审计`**，确认策略命中计数（`counter packets`）与 `fw_managed drop:` 拦截日志正常回填看板。
-8. **开启生产门禁**（**「📋 变更审批与快照」**）：
-   - 正式多人使用前勾选：**`生产环境必须审批后下发`**、**`禁止自提自批`**；
-   - 按需在 **「👥 权限与审计」** 创建 `operator` / `auditor` / `viewer` 分级账号并限制 `allowed_envs`。
+7. **开启自动采集与安全看板**：
+   - 跑一次 **`🔎 全量审计`** 验证命中计数与 `fw_managed drop:` 拦截日志回填；
+   - 在 **「📜 任务日志与定时」** 开启 **「定时自动采集拦截日志（只读审计）」**（默认每 15 分钟一次，自动去重）。
+8. **开启生产门禁与分级权限**：
+   - 在 **「📋 变更审批与快照」** 勾选 **`生产环境必须审批后下发`** 与 **`禁止自提自批`**；
+   - 在 **「👥 权限与审计」** 按需创建 `operator` / `auditor` / `viewer` 账号并配置 `allowed_envs` 环境范围。
 
 ---
 
-## 6. 备份与恢复
+## 五、升级、备份与恢复
 
-必须同时备份以下 **两处**（缺 `.env` 中的加密密钥会导致已存服务器密码/私钥无法解密）：
-
+### 升级镜像
 ```bash
+cd /opt/fw-console
+docker compose pull && docker compose up -d
+```
+
+### 备份（务必同时备份 `.env`）
+```bash
+cd /opt/fw-console
 tar -czf fw-console-backup-$(date +%F).tar.gz data/fw-console .env
 ```
 
-恢复时原样解压回 `/opt/fw-console`，执行：
-
-```bash
-docker compose -f compose.fw-console.yaml up -d
-```
+### 恢复
+新机器解压上述备份回 `/opt/fw-console`，保留 `compose.yaml`，执行 `docker compose up -d` 即可。
 
 ---
 
-## 7. 已知边界提醒
+## 六、已知边界
 
-- **只管宿主机入站（`input`）**：不碰 `forward`/`nat`；Docker `-p` 映射端口走 `FORWARD`，入站规则管不住（推荐容器只绑 `127.0.0.1` 或另配 `DOCKER-USER`）。
-- **SSH 凭据建议**：试点可用账号密码，正式生产建议切为专用运维账号 `fwops` + 专用 SSH 私钥，并在固化 `known_hosts` 后开启 **SSH 指纹校验**。
-- **应急封 IP**：加入 nftables 临时黑名单集合，到期自动解除；下次全量强制重载（`reconcile`）会清掉临时封禁，长期封禁请写进访问策略的显式 `DENY`。
+- **只管宿主机入站（`input`）**：不碰 `forward` / `nat`，不破坏 Docker / K8s 网络；Docker `-p` 映射端口走 `FORWARD`，建议改为绑 `127.0.0.1` 或另行维护 `DOCKER-USER`。
+- **SSH 指纹校验**：首次内网摸底后，建议固化 `known_hosts` 并在 **「变更审批与快照」** 中开启 **`SSH 指纹校验`**。
+- **应急封 IP**：临时黑名单到期自动解封；强制纠偏（`reconcile`）会清空临时封禁集合，长期封禁请用访问策略的显式 `DENY`。

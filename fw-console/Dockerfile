@@ -12,11 +12,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-COPY requirements.txt /app/requirements.txt
+COPY fw-console/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 
-COPY app.py db.py runner.py /app/
-COPY static /app/static
+COPY fw-console/app.py fw-console/db.py fw-console/runner.py /app/
+COPY fw-console/static /app/static
+COPY ansible-firewall /app/ansible-firewall
 
 EXPOSE 8080
 

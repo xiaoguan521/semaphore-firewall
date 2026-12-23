@@ -1,0 +1,14 @@
+.git
+.github
+.env
+data
+config
+dist
+*.tar
+*.tar.gz
+*.key
+*.pem
+fwops_key
+fwops_key.pub
+__pycache__
+*.pyc

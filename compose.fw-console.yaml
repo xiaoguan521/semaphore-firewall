@@ -1,8 +1,8 @@
 services:
   fw-console:
     build:
-      context: ./fw-console
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: ./fw-console/Dockerfile
     image: fw-console:local
     container_name: fw-console
     restart: unless-stopped
@@ -11,7 +11,6 @@ services:
       - "127.0.0.1:3001:8080"
     volumes:
       - ./data/fw-console:/app/data
-      - ./ansible-firewall:/app/ansible-firewall:ro
     environment:
       TZ: Asia/Shanghai
       SEMAPHORE_ADMIN: ${SEMAPHORE_ADMIN:-admin}
