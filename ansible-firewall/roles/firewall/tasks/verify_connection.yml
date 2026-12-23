@@ -9,3 +9,5 @@
     delay: 2
     connect_timeout: 3
     timeout: "{{ fw_effective_verify_timeout | int }}"
+  # 只需验证新建 SSH 握手与远端 Python 可达，无需 sudo 提权（避免 password sudo 触发 12s 提权超时误判）
+  become: false
