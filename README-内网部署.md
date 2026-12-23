@@ -92,6 +92,7 @@ curl -sS http://127.0.0.1:3001/api/ping && echo ""
    本地浏览器打开 `http://127.0.0.1:3001`，用 `admin` 和 `/opt/fw-console/.env` 里的 `SEMAPHORE_ADMIN_PASSWORD` 登录。
 
 2. **正式多人访问（HTTPS 反向代理）**：
+   - 启用 HTTPS 反代后，建议在 `compose.yaml` 的 `environment:` 中增加 `FW_COOKIE_SECURE: "true"`（仅 HTTPS 传输登录 Cookie）。
    - Caddy 示例：
      ```caddyfile
      fw.sjgjj.cn {

@@ -1,0 +1,28 @@
+---
+# 一键撤回：停用开机加载与回滚定时器，删除 inet fw_managed 表及配置文件。
+# 不影响原 firewalld / ufw / iptables / Docker / K8s。
+- name: 撤回 fw_managed 防火墙规则
+  hosts: all
+  become: true
+  gather_facts: false
+  serial: "{{ fw_serial | default(1) | int }}"
+  tasks:
+    - name: 停用 fw-managed 与 fw-rollback.timer
+      ansible.builtin.shell: systemctl disable --now fw-managed fw-rollback.timer 2>/dev/null || true
+      changed_when: true
+
+    - name: 删除 inet fw_managed 表（若存在）
+      ansible.builtin.shell: nft delete table inet fw_managed 2>/dev/null || true
+      changed_when: true
+
+    - name: 删除持久化规则文件与备份
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/nftables.d/fw_managed.nft
+        - /etc/nftables.d/fw_managed.nft.bak
+
+    - name: 输出撤回完成标记
+      ansible.builtin.debug:
+        msg: "__FW_REMOVED__:{{ inventory_hostname }}"

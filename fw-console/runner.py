@@ -30,6 +30,7 @@ ACTION_PLAYBOOK = {
     "block_ip": "playbooks/block-ip.yml",
     "reconcile": "playbooks/apply.yml",
     "probe_topo": "playbooks/discover_connections.yml",
+    "remove": "playbooks/remove.yml",
 }
 
 
@@ -308,16 +309,16 @@ def compile_firewall_plan() -> Dict[str, Any]:
     edge_map: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
 
     def add_edge(src_id: str, dst_id: str, direction: str, proto: str, ports: List[Any],
-                 policy_name: str, external: bool = False, policy_meta: Optional[Dict[str, Any]] = None):
+                 policy_name: str, external: bool = False, policy_meta: Optional[Dict[str, Any]] = None, action: str = "allow"):
         if src_id == dst_id:
             return
         port_txt = f"{proto.upper()}:{','.join(map(str, ports))}" if ports else f"{proto.upper()}:ALL"
         if direction == "bidirectional":
             a, b = sorted([src_id, dst_id])
-            key = (a, b, "bi")
+            key = (a, b, f"bi:{action}")
             s_out, d_out = a, b
         else:
-            key = (src_id, dst_id, "one")
+            key = (src_id, dst_id, f"one:{action}")
             s_out, d_out = src_id, dst_id
 
         src_env = host_map[s_out]["env_code"] if s_out in host_map else "__ext__"
@@ -325,14 +326,14 @@ def compile_firewall_plan() -> Dict[str, Any]:
         cross_env = (not external) and (src_env != dst_env)
 
         detail = policy_meta or {
-            "id": None, "name": policy_name, "action": "allow", "direction": direction,
+            "id": None, "name": policy_name, "action": action, "direction": direction,
             "proto": proto, "ports": ports, "same_env_only": False, "description": "", "is_intra": False,
         }
 
         if key not in edge_map:
             edge_map[key] = {
                 "src": s_out, "dst": d_out, "src_env": src_env, "dst_env": dst_env,
-                "direction": direction, "cross_env": cross_env, "external": external,
+                "direction": direction, "action": action, "cross_env": cross_env, "external": external,
                 "labels": [port_txt], "policies": [policy_name], "policy_details": [detail],
             }
         else:
@@ -342,31 +343,35 @@ def compile_firewall_plan() -> Dict[str, Any]:
                 edge_map[key]["policies"].append(policy_name)
                 edge_map[key]["policy_details"].append(detail)
 
-    for e in envs:
-        if e["intra_allow_all"]:
-            members = [h["name"] for h in hosts if h["env_code"] == e["code"]]
-            for i in range(len(members)):
-                for j in range(i + 1, len(members)):
-                    add_edge(
-                        members[i], members[j], "bidirectional", "any", [],
-                        f"同环境({e['name']})互通",
-                        policy_meta={
-                            "id": None, "env_code": e["code"], "name": f"同环境({e['name']})默认互通",
-                            "action": "allow", "direction": "bidirectional", "proto": "any", "ports": [],
-                            "same_env_only": True, "is_intra": True,
-                            "description": f"由「环境与隔离域」中 {e['name']} 的「同环境内默认互通」开关自动生成",
-                        },
-                    )
+    if default_policy == "drop":
+        for e in envs:
+            if e["intra_allow_all"]:
+                members = [h["name"] for h in hosts if h["env_code"] == e["code"]]
+                for i in range(len(members)):
+                    for j in range(i + 1, len(members)):
+                        add_edge(
+                            members[i], members[j], "bidirectional", "any", [],
+                            f"同环境({e['name']})互通",
+                            policy_meta={
+                                "id": None, "env_code": e["code"], "name": f"同环境({e['name']})默认互通",
+                                "action": "allow", "direction": "bidirectional", "proto": "any", "ports": [],
+                                "same_env_only": True, "is_intra": True,
+                                "description": f"由「环境与隔离域」中 {e['name']} 的「同环境内默认互通」开关自动生成",
+                            },
+                        )
 
     for p in policies:
-        if not p.get("enabled", True) or p.get("action", "allow") == "deny":
+        if not p.get("enabled", True):
+            continue
+        p_action = p.get("action", "allow")
+        if p_action == "deny" and default_policy == "drop":
             continue
         proto = p.get("proto", "tcp")
         ports = p.get("ports", []) if proto != "any" else []
         same_env = bool(p.get("same_env_only"))
         dst_hosts = match_hosts(p["dst_type"], p["dst_value"])
         p_meta = {
-            "id": p["id"], "priority": p.get("priority", 100), "action": "allow", "name": p["name"],
+            "id": p["id"], "priority": p.get("priority", 100), "action": p_action, "name": p["name"],
             "direction": p.get("direction", "oneway"),
             "src_type": p["src_type"], "src_value": p["src_value"],
             "dst_type": p["dst_type"], "dst_value": p["dst_value"],
@@ -376,14 +381,17 @@ def compile_firewall_plan() -> Dict[str, Any]:
         if p["src_type"] in ("any", "zone"):
             ext_id = "__ext__:any" if p["src_type"] == "any" else f"__ext__:{p['src_value']}"
             for dh in dst_hosts:
-                add_edge(ext_id, dh["name"], "oneway", proto, ports, p["name"], external=True, policy_meta=p_meta)
+                add_edge(ext_id, dh["name"], "oneway", proto, ports, p["name"], external=True, policy_meta=p_meta, action=p_action)
         else:
             src_hosts = match_hosts(p["src_type"], p["src_value"])
+            # For large env-to-env DENY policies, avoid unreadable O(N*M) red spiderweb
+            if p_action == "deny" and len(src_hosts) * len(dst_hosts) > 25:
+                continue
             for sh in src_hosts:
                 for dh in dst_hosts:
                     if same_env and sh["env_code"] != dh["env_code"]:
                         continue
-                    add_edge(sh["name"], dh["name"], p.get("direction", "oneway"), proto, ports, p["name"], external=False, policy_meta=p_meta)
+                    add_edge(sh["name"], dh["name"], p.get("direction", "oneway"), proto, ports, p["name"], external=False, policy_meta=p_meta, action=p_action)
 
     return {
         "fw_zones": fw_zones,
@@ -454,25 +462,49 @@ def analyze_policies() -> Dict[str, Any]:
                 "message": "零命中规则：尚未采集到命中计数（可能是未下发或长期未使用的僵尸规则）",
             })
 
-    # Shadowing check (earlier broader rule covers later narrower rule on same dst & ports)
+    # Shadowing / conflict check (expands bidirectional policies into both directions)
+    def _directed_entries(pol: Dict[str, Any]) -> List[Tuple[Set[str], Set[str], bool]]:
+        dst_set = {h["name"] for h in match_hosts(pol["dst_type"], pol["dst_value"])}
+        src_any = pol["src_type"] == "any"
+        src_set = set() if src_any else (
+            set(_split_vals(pol["src_value"])) if pol["src_type"] == "zone"
+            else {h["name"] for h in match_hosts(pol["src_type"], pol["src_value"])}
+        )
+        entries = [(src_set, dst_set, src_any)]
+        if pol.get("direction") == "bidirectional" and pol["src_type"] in ("env", "host", "tag"):
+            rev_dst = {h["name"] for h in match_hosts(pol["src_type"], pol["src_value"])}
+            rev_src = {h["name"] for h in match_hosts(pol["dst_type"], pol["dst_value"])}
+            entries.append((rev_src, rev_dst, False))
+        return entries
+
+    reported_pairs: Set[Tuple[int, int]] = set()
     for i in range(len(enabled_policies)):
         hi = enabled_policies[i]
-        hi_dst = {h["name"] for h in match_hosts(hi["dst_type"], hi["dst_value"])}
         hi_ports = {str(x) for x in hi.get("ports", [])}
+        hi_dirs = _directed_entries(hi)
         for j in range(i + 1, len(enabled_policies)):
             lo = enabled_policies[j]
-            lo_dst = {h["name"] for h in match_hosts(lo["dst_type"], lo["dst_value"])}
-            if not lo_dst or not lo_dst.issubset(hi_dst):
+            if (hi["id"], lo["id"]) in reported_pairs:
                 continue
             lo_ports = {str(x) for x in lo.get("ports", [])}
             proto_cov = hi["proto"] == "any" or hi["proto"] == lo["proto"]
             port_cov = hi["proto"] == "any" or not hi_ports or (lo_ports and lo_ports.issubset(hi_ports))
-            src_cov = (
-                hi["src_type"] == "any"
-                or (hi["src_type"] == lo["src_type"] and set(_split_vals(lo["src_value"])).issubset(set(_split_vals(hi["src_value"]))))
-            )
-            if proto_cov and port_cov and src_cov and bool(hi.get("same_env_only")) == bool(lo.get("same_env_only")):
-                # Skip exact duplicate already reported
+            if not (proto_cov and port_cov and bool(hi.get("same_env_only")) == bool(lo.get("same_env_only"))):
+                continue
+            lo_dirs = _directed_entries(lo)
+            covered = False
+            for h_src, h_dst, h_any in hi_dirs:
+                for l_src, l_dst, l_any in lo_dirs:
+                    if not l_dst or not l_dst.issubset(h_dst):
+                        continue
+                    src_cov = h_any or (not l_any and bool(l_src) and l_src.issubset(h_src) and (hi["src_type"] == "zone") == (lo["src_type"] == "zone"))
+                    if src_cov:
+                        covered = True
+                        break
+                if covered:
+                    break
+            if covered:
+                reported_pairs.add((hi["id"], lo["id"]))
                 if hi.get("action", "allow") != lo.get("action", "allow"):
                     issues.append({
                         "type": "conflict", "severity": "error", "policy_id": lo["id"], "policy_name": lo["name"],
@@ -823,14 +855,30 @@ def _extract_audit_data(output: str):
                     "log_hash": lhash,
                 })
 
-        # 3. Conflict / drift health update
+        # 3. Conflict / true cfg_sha drift health update
+        host_map = {h["name"]: h for h in db.list_hosts(include_secret=False)}
+        expected_sha = (host_map.get(hname) or {}).get("applied_cfg_sha", "")
+        actual_sha = (data.get("cfg_sha") or "").strip()
         active_other = [s for i, s in enumerate(("firewalld", "ufw")) if i < len(fw_svcs) and fw_svcs[i].strip() == "active"]
         if active_other:
             detail = f"检测到 {'/'.join(active_other)} 正在运行，可能与 fw_managed 产生双重拦截冲突"
             db.update_host_health(hname, "drift", detail)
             drift_alerts.append(f"{hname}: {detail}")
         elif table_rc != 0:
-            db.update_host_health(hname, "unknown", "尚未下发 inet fw_managed 表")
+            if expected_sha:
+                detail = "inet fw_managed 表已被外部删除或清空（与上次下发不一致）"
+                db.update_host_health(hname, "drift", detail)
+                drift_alerts.append(f"{hname}: {detail}")
+            else:
+                db.update_host_health(hname, "unknown", "尚未下发 inet fw_managed 表")
+        elif "chain input" not in table_lines:
+            detail = "fw_managed 表缺少 input 链，规则可能被手工清空或损坏"
+            db.update_host_health(hname, "drift", detail)
+            drift_alerts.append(f"{hname}: {detail}")
+        elif expected_sha and actual_sha and actual_sha != expected_sha:
+            detail = f"配置文件哈希与上次下发不一致（期望 {expected_sha[:8]} / 实际 {actual_sha[:8]}），可能被手工修改"
+            db.update_host_health(hname, "drift", detail)
+            drift_alerts.append(f"{hname}: {detail}")
         else:
             db.update_host_health(hname, "online", "")
 
@@ -903,10 +951,32 @@ def stop_task(task_id: int) -> bool:
     return False
 
 
+def _extract_applied_sha(output: str):
+    for m in re.finditer(r'__FW_APPLIED__:([^:\s"\\]+):([0-9a-fA-F]{64})', output):
+        hname, sha = m.group(1), m.group(2)
+        db.update_host_applied_sha(hname, sha)
+        db.update_host_health(hname, "online", "")
+
+
+def _extract_removed_hosts(output: str):
+    for m in re.finditer(r'__FW_REMOVED__:([^\s"\\]+)', output):
+        hname = m.group(1)
+        db.update_host_applied_sha(hname, "")
+        db.update_host_health(hname, "unknown", "已一键撤回 fw_managed 规则表")
+
+
 def start_task(action: str, target: str = "all", params: Optional[Dict[str, Any]] = None, triggered_by: str = "manual") -> int:
     if action not in ACTION_PLAYBOOK:
         raise ValueError(f"Unsupported action: {action}")
     params = params or {}
+
+    if action == "block_ip":
+        bip = str(params.get("block_ip", "")).strip()
+        zones = {z["name"]: z for z in db.list_zones()}
+        mgmt_cidrs = (zones.get("mgmt_net") or {}).get("cidrs", [])
+        if bip and _ip_in_cidrs(bip, mgmt_cidrs):
+            raise ValueError(f"禁止封禁管理入口网段 (mgmt_net) 内的 IP（{bip}），避免锁死 SSH！")
+
     task_id = db.create_task(action, target, params, triggered_by=triggered_by)
 
     if action == "block_ip":
@@ -976,6 +1046,12 @@ def _execute_task(task_id: int, action: str, target: str, params: Dict[str, Any]
                 cmd.extend(["--limit", f"env_{_slug(target[4:])}" if target.startswith("env:") else target])
 
             extra_vars: Dict[str, Any] = {}
+            if action in ("apply", "reconcile", "remove"):
+                try:
+                    serial_n = max(1, min(10, int(db.get_all_settings().get("fw_serial", "1"))))
+                except ValueError:
+                    serial_n = 1
+                extra_vars["fw_serial"] = serial_n
             if action == "reconcile":
                 extra_vars["fw_force_reload"] = True
             elif action == "apply" and params.get("fw_force_reload"):
@@ -1041,6 +1117,10 @@ def _execute_task(task_id: int, action: str, target: str, params: Dict[str, Any]
                 _extract_discover_summary(text_out)
             elif action == "audit":
                 _extract_audit_data(text_out)
+            elif action in ("apply", "reconcile"):
+                _extract_applied_sha(text_out)
+            elif action == "remove":
+                _extract_removed_hosts(text_out)
             elif action == "probe_topo":
                 found_links = _extract_probe_data(text_out)
                 db.append_task_output(task_id, f"\n>>> 自探测完成，共提取 {found_links} 条互通连接记录（请在控制台确认后一键转为策略）\n")

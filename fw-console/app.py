@@ -202,6 +202,7 @@ class SettingsReq(BaseModel):
     fw_rollback_seconds: Optional[int] = None
     fw_log_drops: Optional[bool] = None
     fw_default_policy: Optional[str] = None
+    fw_serial: Optional[int] = None
     schedule_enabled: Optional[bool] = None
     schedule_hour: Optional[int] = None
     schedule_minute: Optional[int] = None
@@ -265,7 +266,14 @@ def login(req: LoginReq, response: Response):
     if not u or not u["enabled"] or not db.verify_password(req.password, u["password_hash"]):
         raise HTTPException(status_code=401, detail="用户名或密码错误（或账号已禁用）")
     token = _sign_token(u["username"], u["role"])
-    response.set_cookie(key="fw_session", value=token, httponly=True, samesite="lax", max_age=7 * 86400)
+    response.set_cookie(
+        key="fw_session",
+        value=token,
+        httponly=True,
+        samesite="lax",
+        secure=os.environ.get("FW_COOKIE_SECURE", "false").lower() == "true",
+        max_age=7 * 86400,
+    )
     db.add_audit_log(u["username"], u["role"], "login", "auth", u["username"], "登录控制台")
     return {"ok": True, "username": u["username"], "role": u["role"], "display_name": u["display_name"]}
 
@@ -648,6 +656,8 @@ def api_my_ip(_: Dict[str, Any] = Depends(require_auth)):
 def api_run_task(req: RunTaskReq, user: Dict[str, Any] = Depends(require_auth)):
     if req.action in ("apply", "reconcile", "block_ip") and user["role"] not in ("admin", "operator"):
         raise HTTPException(status_code=403, detail="当前角色无权执行下发或封禁操作")
+    if req.action == "remove" and user["role"] != "admin":
+        raise HTTPException(status_code=403, detail="仅管理员可执行一键撤回防火墙规则表操作")
     # Check env-level RBAC permission (supports env:xxx, single host, or comma-separated hosts)
     all_hosts = db.list_hosts()
     if req.target.startswith("env:") and not _env_allowed(user, req.target[4:]):
@@ -783,6 +793,8 @@ def api_update_settings(req: SettingsReq, user: Dict[str, Any] = Depends(require
         if dp not in ("accept", "drop"):
             raise HTTPException(status_code=400, detail="兜底策略仅支持 accept 或 drop")
         updates["fw_default_policy"] = dp
+    if req.fw_serial is not None:
+        updates["fw_serial"] = str(max(1, min(10, int(req.fw_serial))))
     if req.schedule_enabled is not None: updates["schedule_enabled"] = "true" if req.schedule_enabled else "false"
     if req.schedule_hour is not None: updates["schedule_hour"] = str(req.schedule_hour)
     if req.schedule_minute is not None: updates["schedule_minute"] = str(req.schedule_minute)

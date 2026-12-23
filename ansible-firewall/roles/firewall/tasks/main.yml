@@ -279,3 +279,15 @@
   when:
     - not (fw_check_only | default(false) | bool)
     - fw_needs_load | bool
+
+- name: 记录已下发配置文件 SHA256（用于后续真漂移比对）
+  ansible.builtin.command: "sha256sum {{ fw_config_path }}"
+  register: fw_applied_sha
+  changed_when: false
+  failed_when: false
+  when: not (fw_check_only | default(false) | bool)
+
+- name: 输出下发哈希标记
+  ansible.builtin.debug:
+    msg: "__FW_APPLIED__:{{ inventory_hostname }}:{{ (fw_applied_sha.stdout.split()[0] if fw_applied_sha.rc == 0 and fw_applied_sha.stdout else '') }}"
+  when: not (fw_check_only | default(false) | bool)

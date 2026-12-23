@@ -32,7 +32,7 @@ const state = {
 const ACTION_LABELS = {
   discover: '🔍 摸底探测', check: '📋 检查预览(diff)', apply: '🚀 下发规则',
   audit: '🔎 规则审计', block_ip: '🚫 应急封 IP', reconcile: '🔄 纠偏重载',
-  probe_topo: '📡 自探测互通',
+  probe_topo: '📡 自探测互通', remove: '↩️ 撤回规则表',
 };
 const STATUS_LABELS = { running: '执行中...', success: '成功', failed: '失败' };
 const HEALTH_LABELS = { online: '在线正常', offline: '失联离线', drift: '规则漂移', unknown: '未检测' };
@@ -315,6 +315,7 @@ function renderHosts() {
             <button class="btn btn-default btn-xs" onclick="runTask('discover', '${esc(h.name)}')">摸底</button>
             <button class="btn btn-default btn-xs" onclick="runTask('check', '${esc(h.name)}')">检查</button>
             <button class="btn btn-danger btn-xs" onclick="confirmApply('${esc(h.name)}')">下发</button>
+            <button class="btn btn-default btn-xs" onclick="confirmRemove('${esc(h.name)}')">撤回</button>
             <button class="btn btn-default btn-xs" onclick="openHostModal(${h.id})">编辑</button>
             <button class="btn btn-default btn-xs" onclick="deleteHost(${h.id}, '${esc(h.name)}')">删除</button>
           </div>
@@ -960,6 +961,8 @@ function renderTasksPage() {
   document.getElementById('sched-hour').value = state.settings.schedule_hour || 3;
   document.getElementById('sched-minute').value = state.settings.schedule_minute || 0;
   document.getElementById('set-rollback').value = state.settings.fw_rollback_seconds || 180;
+  const serEl = document.getElementById('set-serial');
+  if (serEl) serEl.value = String(state.settings.fw_serial || '1');
   const aiEn = document.getElementById('audit-int-enabled');
   if (aiEn) aiEn.checked = state.settings.audit_interval_enabled === 'true';
   const aiMin = document.getElementById('audit-int-min');
@@ -983,6 +986,7 @@ async function saveSettings() {
         schedule_hour: Number(document.getElementById('sched-hour').value),
         schedule_minute: Number(document.getElementById('sched-minute').value),
         fw_rollback_seconds: Number(document.getElementById('set-rollback').value),
+        fw_serial: Number(document.getElementById('set-serial')?.value || 1),
         audit_interval_enabled: document.getElementById('audit-int-enabled').checked,
         audit_interval_minutes: Number(document.getElementById('audit-int-min').value || 15),
       }),
@@ -1294,7 +1298,8 @@ function renderTopology() {
     const s = pos[e.src], d = pos[e.dst]; if (!s || !d) return '';
     const { d: pathD, lx, ly } = computeEdgePath(s, d, idx);
     let stroke = '#2563eb', me = 'url(#arr-one)', ms = '', dash = '';
-    if (e.external) { stroke = '#059669'; me = 'url(#arr-ext)'; dash = 'stroke-dasharray="5 3"'; }
+    if (e.action === 'deny') { stroke = '#dc2626'; me = 'url(#arr-deny)'; ms = e.direction === 'bidirectional' ? 'marker-start="url(#arr-deny)"' : ''; dash = 'stroke-dasharray="6 4"'; }
+    else if (e.external) { stroke = '#059669'; me = 'url(#arr-ext)'; dash = 'stroke-dasharray="5 3"'; }
     else if (e.direction === 'bidirectional') { stroke = '#7c3aed'; me = 'url(#arr-bi)'; ms = 'marker-start="url(#arr-bi)"'; }
     else if (e.cross_env) { stroke = '#ea580c'; me = 'url(#arr-cross)'; }
     const label = (e.labels || []).join(' '); const lw = Math.max(48, label.length * 6.8 + 12);
@@ -1318,7 +1323,10 @@ function renderTopology() {
     const envObj = allEnvs.find((e) => e.code === p.env_code); const accent = envObj ? envObj.color : '#165dff';
     const tags = (p.node.tags || []).slice(0, 3).join(' · ') || '无标签';
     const dotCol = p.node.health_status === 'drift' ? '#f59e0b' : (p.node.health_status === 'offline' ? '#dc2626' : (p.node.health_status === 'online' ? '#16a34a' : '#cbd5e1'));
-    return `<g class="topo-node" data-node-id="${esc(id)}" transform="translate(${p.x},${p.y})"><rect class="node-rect" width="${p.w}" height="${p.h}" rx="10" fill="#fff" stroke="${esc(accent)}" stroke-width="1.6"/><rect width="6" height="${p.h}" rx="3" fill="${esc(accent)}"/><circle cx="${p.w - 14}" cy="16" r="5" fill="${dotCol}"/><text x="14" y="22" font-size="12.5" font-weight="700" fill="#0f172a">${esc(p.node.name)}</text><text x="14" y="40" font-size="11.5" font-family="ui-monospace, monospace" fill="#475569">${esc(p.node.ip)}</text><text x="14" y="56" font-size="10.5" fill="${esc(accent)}">${esc(p.isCrossPeer && envObj ? envObj.name + ' · ' : '')}${esc(tags)}</text></g>`;
+    const fullName = String(p.node.name || '');
+    const maxChars = Math.max(10, Math.floor((p.w - 38) / 7.2));
+    const shortName = fullName.length > maxChars ? `${fullName.slice(0, maxChars - 1)}…` : fullName;
+    return `<g class="topo-node" data-node-id="${esc(id)}" transform="translate(${p.x},${p.y})"><title>${esc(fullName)} (${esc(p.node.ip)})</title><rect class="node-rect" width="${p.w}" height="${p.h}" rx="10" fill="#fff" stroke="${esc(accent)}" stroke-width="1.6"/><rect width="6" height="${p.h}" rx="3" fill="${esc(accent)}"/><circle cx="${p.w - 14}" cy="16" r="5" fill="${dotCol}"/><text x="14" y="22" font-size="12.5" font-weight="700" fill="#0f172a">${esc(shortName)}</text><text x="14" y="40" font-size="11.5" font-family="ui-monospace, monospace" fill="#475569">${esc(p.node.ip)}</text><text x="14" y="56" font-size="10.5" fill="${esc(accent)}">${esc(p.isCrossPeer && envObj ? envObj.name + ' · ' : '')}${esc(tags)}</text></g>`;
   }).join('');
 
   wrap.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="${svgW}" height="${svgH}" viewBox="0 0 ${svgW} ${svgH}" style="transform:scale(${state.topoZoom});">${defs}${boxesSvg}${edgesSvg}${traceSvg}${nodesSvg}</svg>`;
@@ -1362,6 +1370,11 @@ function confirmApply(target) {
   const mgmt = state.zones.find((z) => z.name === 'mgmt_net');
   if (!confirm(`确定向【${target}】下发规则吗？\n当前 mgmt_net: ${mgmt ? mgmt.cidrs.join(', ') : '(空)'}\n失败将自动 180 秒回滚。`)) return;
   runTask('apply', target);
+}
+
+function confirmRemove(target) {
+  if (!confirm(`确定从【${target}】一键撤回 fw_managed 防火墙规则表吗？\n\n将停用开机加载服务并删除 /etc/nftables.d/fw_managed.nft，不会影响原 firewalld / ufw / Docker / K8s。`)) return;
+  runTask('remove', target);
 }
 async function runTask(action, target = 'all', params = {}) {
   try { const { task_id } = await api('/api/tasks/run', { method: 'POST', body: JSON.stringify({ action, target, params }) }); openLogDrawer(task_id); await loadAll(); } catch (e) { toast(e.message); }

@@ -160,7 +160,7 @@
                 <th>健康状态</th>
                 <th>业务标签</th>
                 <th>系统 / nft 信息</th>
-                <th style="width: 340px;">操作</th>
+                <th style="width: 390px;">操作</th>
               </tr>
             </thead>
             <tbody id="hosts-tbody"></tbody>
@@ -487,6 +487,13 @@
               <input type="number" id="sched-minute" min="0" max="59" value="0" class="num-sm" />
               <span>｜ 回滚超时(秒)</span>
               <input type="number" id="set-rollback" min="30" max="600" value="180" class="num-sm" />
+              <span>｜ 下发并发</span>
+              <select id="set-serial" style="width:82px;">
+                <option value="1">1 台</option>
+                <option value="3">3 台</option>
+                <option value="5">5 台</option>
+                <option value="10">10 台</option>
+              </select>
               <button class="btn btn-primary btn-sm" onclick="saveSettings()">保存设置</button>
             </div>
           </div>
@@ -857,6 +864,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=20261223k"></script>
+  <script src="/static/app.js?v=20261223l"></script>
 </body>
 </html>

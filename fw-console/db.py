@@ -255,6 +255,7 @@ def init_db():
             ("policies", "last_hit_at", "INTEGER"),
             ("drop_logs", "log_hash", "TEXT NOT NULL DEFAULT ''"),
             ("tasks", "summary", "TEXT NOT NULL DEFAULT ''"),
+            ("hosts", "applied_cfg_sha", "TEXT NOT NULL DEFAULT ''"),
         ]
         for tbl, col, ddl in migrations:
             if not _column_exists(conn, tbl, col):
@@ -280,6 +281,7 @@ def _seed_defaults(conn: sqlite3.Connection):
         "fw_rollback_seconds": "180",
         "fw_log_drops": "true",
         "fw_default_policy": "accept",
+        "fw_serial": "1",
         "schedule_enabled": "false",
         "schedule_hour": "3",
         "schedule_minute": "0",
@@ -555,6 +557,7 @@ def list_hosts(include_secret: bool = False) -> List[Dict[str, Any]]:
             "last_info": r["last_info"],
             "health_status": r["health_status"] or "unknown",
             "drift_detail": r["drift_detail"] or "",
+            "applied_cfg_sha": r["applied_cfg_sha"] if "applied_cfg_sha" in r.keys() else "",
             "last_check_at": r["last_check_at"],
             "created_at": r["created_at"],
             "updated_at": r["updated_at"],
@@ -584,6 +587,7 @@ def get_host(host_id: int) -> Optional[Dict[str, Any]]:
         "last_info": r["last_info"],
         "health_status": r["health_status"] or "unknown",
         "drift_detail": r["drift_detail"] or "",
+        "applied_cfg_sha": r["applied_cfg_sha"] if "applied_cfg_sha" in r.keys() else "",
         "last_check_at": r["last_check_at"],
     }
 
@@ -633,6 +637,15 @@ def upsert_host(data: Dict[str, Any], host_id: Optional[int] = None) -> int:
                     (name, ip, ssh_port, ssh_user, auth_type, env_code, tags_json, notes, now, host_id),
                 )
             return host_id
+
+
+def update_host_applied_sha(name: str, cfg_sha: str):
+    now = int(time.time())
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE hosts SET applied_cfg_sha=?, updated_at=? WHERE name=?",
+            ((cfg_sha or "").strip(), now, name),
+        )
 
 
 def update_host_health(name: str, status: str, drift_detail: str = "", last_info: Optional[str] = None):
