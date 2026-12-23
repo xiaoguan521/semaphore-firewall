@@ -421,7 +421,7 @@ def _extract_applied_sha(output: str, plan: Optional[Dict[str, Any]] = None, tas
                 task_id=task_id,
             )
         else:
-            db.update_host_applied_sha(hname, sha)
+            db.update_host_applied_state(hname, sha, plan_sha="", applied_policies={}, task_id=task_id)
         db.update_host_health(hname, "online", "")
         if hname not in applied_hosts:
             applied_hosts.append(hname)
@@ -495,6 +495,24 @@ def _summarize_task_output(action: str, output: str, rc: int, found_links: int =
     return f"执行失败 (exit {rc})"
 
 
+def _append_limit_args(cmd: List[str], target: str, workdir: Path) -> None:
+    if not target or target == "all":
+        return
+    if target.startswith("env:"):
+        cmd.extend(["--limit", f"env_{_slug(target[4:])}"])
+        return
+    # Use Ansible @file pattern for long host lists to avoid OS argv length limits
+    if "," in target and (len(target) > 120 or target.count(",") >= 8):
+        hosts = [x.strip() for x in target.split(",") if x.strip()]
+        if hosts:
+            limit_file = workdir / "limit_hosts.txt"
+            limit_file.write_text("\n".join(hosts) + "\n", encoding="utf-8")
+            os.chmod(limit_file, 0o600)
+            cmd.extend(["--limit", f"@{limit_file}"])
+            return
+    cmd.extend(["--limit", target])
+
+
 def _execute_task(task_id: int, action: str, target: str, params: Dict[str, Any]):
     workdir: Optional[Path] = None
     full_output: List[str] = []
@@ -521,15 +539,23 @@ def _execute_task(task_id: int, action: str, target: str, params: Dict[str, Any]
                     db.finish_task(task_id, "failed", "手动停止")
                     return
 
+            # Refresh host state under lock so drift detection sees latest health status
+            latest_hosts = db.list_hosts(include_secret=False)
+            resolved_targets = _resolve_target_host_names(target, latest_hosts)
+            drifted_targets = [
+                h["name"] for h in latest_hosts
+                if h["name"] in resolved_targets and h.get("health_status") == "drift"
+            ]
+
             plan = compile_firewall_plan()
             workdir = _build_runtime_dir(target=target, plan=plan)
             cmd = ["ansible-playbook", ACTION_PLAYBOOK[action]]
             if action in ("probe_topo", "discover", "check", "audit", "block_ip"):
                 cmd.extend(["-f", "10"])
-            if target and target != "all":
-                cmd.extend(["--limit", f"env_{_slug(target[4:])}" if target.startswith("env:") else target])
+            _append_limit_args(cmd, target, workdir)
 
             extra_vars: Dict[str, Any] = {}
+            auto_force_reload = False
             if action in ("apply", "reconcile", "remove"):
                 try:
                     serial_n = max(1, min(10, int(db.get_all_settings().get("fw_serial", "1"))))
@@ -538,13 +564,19 @@ def _execute_task(task_id: int, action: str, target: str, params: Dict[str, Any]
                 extra_vars["fw_serial"] = serial_n
             if action == "reconcile":
                 extra_vars["fw_force_reload"] = True
-            elif action == "apply" and params.get("fw_force_reload"):
-                extra_vars["fw_force_reload"] = True
+            elif action == "apply":
+                if params.get("fw_force_reload"):
+                    extra_vars["fw_force_reload"] = True
+                elif drifted_targets:
+                    # Drifted hosts may have tampered in-memory nftables even when disk config matches;
+                    # force reload so apply actually reconciles them instead of falsely clearing drift.
+                    extra_vars["fw_force_reload"] = True
+                    auto_force_reload = True
             elif action == "block_ip":
                 extra_vars["block_ip"] = str(params["block_ip"]).strip()
                 extra_vars["block_hours"] = int(params["block_hours"])
             elif action == "probe_topo":
-                extra_vars["probe_targets"] = [{"name": h["name"], "ip": h["ip"]} for h in all_hosts]
+                extra_vars["probe_targets"] = [{"name": h["name"], "ip": h["ip"]} for h in latest_hosts]
                 raw_ports = db.get_all_settings().get(
                     "probe_ports",
                     "22,80,443,3306,5432,6379,5672,8080,8443,9000,9092,9100,9200,6443,2379",
@@ -564,7 +596,11 @@ def _execute_task(task_id: int, action: str, target: str, params: Dict[str, Any]
             if extra_vars:
                 cmd.extend(["-e", json.dumps(extra_vars, ensure_ascii=False)])
 
-            header = f">>> 执行任务 #{task_id} [{action}] 目标: {target}\n>>> 命令: {' '.join(cmd)}\n\n"
+            header = f">>> 执行任务 #{task_id} [{action}] 目标: {target}\n>>> 命令: {' '.join(cmd)}\n"
+            if auto_force_reload:
+                preview = ", ".join(drifted_targets[:5]) + (" 等" if len(drifted_targets) > 5 else "")
+                header += f">>> 检测到漂移主机 ({preview})，已自动启用强制重载 (fw_force_reload=true)\n"
+            header += "\n"
             db.append_task_output(task_id, header)
             full_output.append(header)
 

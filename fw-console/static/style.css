@@ -573,7 +573,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--primary); box-sh
 .badge-synced { background: #dcfce7; color: #15803d; }
 .badge-outdated, .badge-partial, .badge-modified, .badge-unknown_baseline { background: #fef3c7; color: #b45309; }
 .badge-never_applied, .badge-not_applied, .badge-added, .badge-pending_disable, .badge-pending_remove { background: #fee2e2; color: #b91c1c; }
-.badge-orphan, .badge-disabled { background: #f1f5f9; color: #475569; }
+.badge-orphan, .badge-disabled, .badge-out_of_scope { background: #f1f5f9; color: #475569; }
 
 .deploy-pill {
   display: inline-flex;
@@ -594,7 +594,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--primary); box-sh
 .deploy-pill-synced { background: #dcfce7; color: #15803d; border-color: #bbf7d0; }
 .deploy-pill-partial, .deploy-pill-outdated, .deploy-pill-unknown_baseline { background: #fef3c7; color: #b45309; border-color: #fde68a; }
 .deploy-pill-not_applied, .deploy-pill-drift, .deploy-pill-pending_disable { background: #fee2e2; color: #b91c1c; border-color: #fecaca; }
-.deploy-pill-orphan, .deploy-pill-disabled { background: #f1f5f9; color: #475569; border-color: #e2e8f0; }
+.deploy-pill-orphan, .deploy-pill-disabled, .deploy-pill-out_of_scope { background: #f1f5f9; color: #475569; border-color: #e2e8f0; }
 
 .mini-host-chips {
   display: flex;

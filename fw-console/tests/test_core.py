@@ -389,6 +389,170 @@ class TestFirewallConsoleCore(unittest.TestCase):
         self.assertEqual(offline["pending_hosts"], 3)
         self.assertTrue(any("尚未下发" in w for w in offline["warnings"]))
 
+    def test_drift_apply_auto_force_reload_and_limit_file(self):
+        import io
+        import json
+        from unittest import mock
+
+        # 1. Long host list uses --limit @file instead of huge argv
+        with tempfile.TemporaryDirectory() as td:
+            cmd = ["ansible-playbook", "playbooks/apply.yml"]
+            many_hosts = ",".join(f"web-{i:02d}" for i in range(1, 13))
+            runner._append_limit_args(cmd, many_hosts, Path(td))
+            self.assertEqual(cmd[-2], "--limit")
+            self.assertTrue(cmd[-1].startswith("@"))
+            limit_path = Path(cmd[-1][1:])
+            self.assertTrue(limit_path.exists())
+            self.assertEqual(len(limit_path.read_text(encoding="utf-8").splitlines()), 12)
+
+        # 2. Applying to a drifted host automatically injects fw_force_reload=true
+        db.update_host_health("prod-db-01", "drift", "fw_managed 表缺少 input 链")
+        tid = db.create_task("apply", "prod-db-01", "tester")
+        captured_cmds = []
+
+        class _FakeProc:
+            def __init__(self, out_text: str):
+                self.stdout = io.StringIO(out_text)
+                self.pid = 99999
+
+            def wait(self):
+                return 0
+
+        def _fake_popen(cmd, **kwargs):
+            captured_cmds.append(list(cmd))
+            sha = "e" * 64
+            return _FakeProc(f'ok: [prod-db-01] => {{"msg": "__FW_APPLIED__:prod-db-01:{sha}"}}\n')
+
+        with mock.patch.object(runner.subprocess, "Popen", side_effect=_fake_popen):
+            runner._execute_task(tid, "apply", "prod-db-01", {})
+
+        self.assertEqual(len(captured_cmds), 1)
+        cmd = captured_cmds[0]
+        self.assertIn("-e", cmd)
+        ev = json.loads(cmd[cmd.index("-e") + 1])
+        self.assertTrue(ev.get("fw_force_reload"))
+        task_row = db.get_task(tid)
+        self.assertEqual(task_row["status"], "success")
+        self.assertIn("fw_force_reload=true", task_row["output"])
+        # Host is now cleanly synced after forced reload
+        sync_after = runner.compute_sync_status()
+        self.assertEqual(sync_after["hosts"]["prod-db-01"]["sync_status"], "synced")
+
+        # 3. Fallback path without plan meta clears stale applied_plan_sha instead of leaving mismatch
+        runner._extract_applied_sha(
+            f'ok: [prod-db-01] => {{"msg": "__FW_APPLIED__:prod-db-01:{"f" * 64}"}}\n',
+            plan=None,
+            task_id=99,
+        )
+        h_db = [h for h in db.list_hosts() if h["name"] == "prod-db-01"][0]
+        self.assertEqual(h_db["applied_plan_sha"], "")
+        self.assertEqual(h_db["applied_cfg_sha"], "f" * 64)
+
+    def test_sync_edge_cases_and_cache_invalidation(self):
+        import engine as eng_mod
+
+        for p in db.list_policies():
+            db.delete_policy(p["id"])
+
+        # Policy targeting all prod hosts (prod-web-01, prod-db-01)
+        pid_prod = db.upsert_policy({
+            "priority": 10, "action": "allow", "name": "prod-only-svc",
+            "direction": "oneway", "src_type": "zone", "src_value": "mgmt_net",
+            "dst_type": "env", "dst_value": "prod",
+            "proto": "tcp", "ports": [8080], "enabled": True,
+        })
+        # Truly orphan policy (nonexistent tag)
+        pid_orphan = db.upsert_policy({
+            "priority": 20, "action": "allow", "name": "orphan-pol",
+            "direction": "oneway", "src_type": "zone", "src_value": "mgmt_net",
+            "dst_type": "tag", "dst_value": "nonexistent_tag",
+            "proto": "tcp", "ports": [9090], "enabled": True,
+        })
+
+        # 1. Drift host with NO applied_plan_sha must NOT produce bogus base_changed diffs
+        db.update_host_health("prod-web-01", "drift", "检测到 firewalld 正在运行")
+        sync_drift = runner.compute_sync_status()
+        hs_web = sync_drift["hosts"]["prod-web-01"]
+        self.assertEqual(hs_web["sync_status"], "drift")
+        self.assertEqual(hs_web["diff"]["base_changed"], [])
+        self.assertEqual(hs_web["rule_statuses"]["__ssh_baseline__"], "drift")
+        db.update_host_health("prod-web-01", "online", "")
+
+        # 2. All target hosts are legacy unknown_baseline -> policy status must be unknown_baseline (not not_applied)
+        db.update_host_applied_sha("prod-web-01", "1" * 64)
+        db.update_host_applied_sha("prod-db-01", "2" * 64)
+        sync_unk = runner.compute_sync_status()
+        self.assertEqual(sync_unk["policies"][str(pid_prod)]["status"], "unknown_baseline")
+        self.assertEqual(sync_unk["policies"][str(pid_prod)]["unknown_baseline_count"], 2)
+
+        # 3. RBAC out_of_scope vs true orphan for test-only operator
+        sync_test = runner.compute_sync_status(allowed_envs=["test"])
+        self.assertEqual(sync_test["policies"][str(pid_prod)]["status"], "out_of_scope")
+        self.assertEqual(sync_test["policies"][str(pid_orphan)]["status"], "orphan")
+
+        # 4. Scope narrowing -> pending_remove (stale_count) and clearing after re-apply
+        plan_full = runner.compile_firewall_plan()
+        runner._extract_applied_sha(
+            f'ok: [prod-web-01] => {{"msg": "__FW_APPLIED__:prod-web-01:{"a" * 64}"}}\n'
+            f'ok: [prod-db-01] => {{"msg": "__FW_APPLIED__:prod-db-01:{"b" * 64}"}}\n',
+            plan=plan_full,
+            task_id=50,
+        )
+        self.assertEqual(runner.compute_sync_status()["policies"][str(pid_prod)]["status"], "synced")
+
+        # Narrow dst from env:prod to host:prod-db-01
+        db.upsert_policy({
+            "priority": 10, "action": "allow", "name": "prod-only-svc",
+            "direction": "oneway", "src_type": "zone", "src_value": "mgmt_net",
+            "dst_type": "host", "dst_value": "prod-db-01",
+            "proto": "tcp", "ports": [8080], "enabled": True,
+        }, policy_id=pid_prod)
+        sync_narrow = runner.compute_sync_status()
+        ps_narrow = sync_narrow["policies"][str(pid_prod)]
+        self.assertEqual(ps_narrow["stale_count"], 1)
+        self.assertEqual(ps_narrow["pending_hosts"], ["prod-web-01"])
+        stale_entry = [e for e in ps_narrow["hosts"] if e["name"] == "prod-web-01"][0]
+        self.assertEqual(stale_entry["status"], "pending_remove")
+
+        # Re-apply prod-web-01 -> stale cleared, policy back to synced
+        plan_narrow = runner.compile_firewall_plan()
+        runner._extract_applied_sha(
+            f'ok: [prod-web-01] => {{"msg": "__FW_APPLIED__:prod-web-01:{"c" * 64}"}}\n',
+            plan=plan_narrow,
+            task_id=51,
+        )
+        self.assertEqual(runner.compute_sync_status()["policies"][str(pid_prod)]["status"], "synced")
+
+        # 5. Editing host IP resets applied sync baseline immediately
+        db_host = [h for h in db.list_hosts() if h["name"] == "prod-db-01"][0]
+        db.upsert_host({
+            "name": db_host["name"],
+            "ip": "10.0.1.99",
+            "ssh_port": db_host["ssh_port"],
+            "ssh_user": db_host["ssh_user"],
+            "auth_type": db_host["auth_type"],
+            "env_code": db_host["env_code"],
+            "tags": db_host["tags"],
+            "notes": db_host["notes"],
+        }, host_id=db_host["id"])
+        sync_ip = runner.compute_sync_status()
+        self.assertEqual(sync_ip["hosts"]["prod-db-01"]["sync_status"], "never_applied")
+
+        # 6. Plan & sync cache hit without DB writes, invalidate immediately upon write
+        eng_mod.invalidate_plan_cache()
+        seq_before = db.get_write_seq()
+        s1 = runner.compute_sync_status()
+        self.assertEqual(len(eng_mod._PLAN_CACHE), 1)
+        self.assertEqual(len(eng_mod._SYNC_CACHE), 1)
+        s2 = runner.compute_sync_status()
+        self.assertEqual(s1, s2)
+        self.assertEqual(db.get_write_seq(), seq_before)
+        db.set_settings({"fw_default_policy": "drop"})
+        self.assertGreater(db.get_write_seq(), seq_before)
+        s3 = runner.compute_sync_status()
+        self.assertEqual(s3["hosts"]["prod-web-01"]["sync_status"], "outdated")
+        self.assertEqual(s3["hosts"]["prod-web-01"]["rule_statuses"]["__intra_env__"], "added")
+
 
 if __name__ == "__main__":
     unittest.main()

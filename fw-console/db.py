@@ -7,6 +7,7 @@ import json
 import os
 import secrets
 import sqlite3
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -18,6 +19,21 @@ from cryptography.fernet import Fernet, InvalidToken
 DATA_DIR = Path(os.environ.get("FW_DATA_DIR", "/app/data"))
 DB_PATH = DATA_DIR / "fw_console.db"
 ANSIBLE_SRC_DIR = Path(os.environ.get("FW_ANSIBLE_DIR", "/app/ansible-firewall"))
+
+_WRITE_SEQ_LOCK = threading.Lock()
+_WRITE_SEQ = 0
+
+
+def get_write_seq() -> int:
+    with _WRITE_SEQ_LOCK:
+        return _WRITE_SEQ
+
+
+def _bump_write_seq() -> int:
+    global _WRITE_SEQ
+    with _WRITE_SEQ_LOCK:
+        _WRITE_SEQ += 1
+        return _WRITE_SEQ
 
 
 def _get_fernet() -> Fernet:
@@ -67,7 +83,10 @@ def get_conn():
     conn.execute("PRAGMA foreign_keys=ON;")
     try:
         yield conn
+        changed = conn.total_changes
         conn.commit()
+        if changed > 0:
+            _bump_write_seq()
     finally:
         conn.close()
 
@@ -654,6 +673,8 @@ def upsert_host(data: Dict[str, Any], host_id: Optional[int] = None) -> int:
             )
             return cur.lastrowid
         else:
+            prev = conn.execute("SELECT ip FROM hosts WHERE id=?", (host_id,)).fetchone()
+            ip_changed = bool(prev and (prev["ip"] or "").strip() != ip)
             if secret:
                 secret_enc = encrypt_secret(secret)
                 conn.execute(
@@ -672,6 +693,17 @@ def upsert_host(data: Dict[str, Any], host_id: Optional[int] = None) -> int:
                     WHERE id=?
                     """,
                     (name, ip, ssh_port, ssh_user, auth_type, env_code, tags_json, notes, now, host_id),
+                )
+            if ip_changed:
+                conn.execute(
+                    """
+                    UPDATE hosts
+                    SET applied_cfg_sha='', applied_plan_sha='', applied_policies_json='{}',
+                        applied_at=NULL, applied_task_id=NULL, health_status='unknown',
+                        drift_detail='', updated_at=?
+                    WHERE id=?
+                    """,
+                    (now, host_id),
                 )
             return host_id
 

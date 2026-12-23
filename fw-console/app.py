@@ -641,7 +641,7 @@ def api_delete_policy(policy_id: int, user: Dict[str, Any] = Depends(require_rol
 def api_matrix(user: Dict[str, Any] = Depends(require_auth)):
     plan = runner.compile_firewall_plan()
     allowed_envs = user.get("allowed_envs") or ["*"]
-    sync = runner.compute_sync_status(plan=plan, allowed_envs=allowed_envs)
+    sync = runner.compute_sync_status(allowed_envs=allowed_envs)
     if "*" in allowed_envs:
         return {
             "envs": plan["envs"],

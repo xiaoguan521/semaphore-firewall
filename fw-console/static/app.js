@@ -228,16 +228,23 @@ function formatHostListLabel(hostNames, prefix = '待同步主机') {
   return `${prefix}（共 ${hostNames.length} 台：${preview}${hostNames.length > 5 ? ` 等` : ''}）`;
 }
 
+function _hasGlobalEnvScope() {
+  const envs = state.user && state.user.allowed_envs;
+  return !envs || !envs.length || envs.includes('*');
+}
+
 function applyPendingHosts(hostNames, prefix = '待同步主机') {
   const uniq = Array.from(new Set(hostNames || [])).filter(Boolean);
   if (!uniq.length) return toast('当前所有目标主机均已同步，无需下发');
-  confirmApply(uniq.join(','), formatHostListLabel(uniq, prefix));
+  const target = (_hasGlobalEnvScope() && state.hosts.length > 0 && uniq.length === state.hosts.length) ? 'all' : uniq.join(',');
+  confirmApply(target, formatHostListLabel(uniq, prefix));
 }
 
 function checkPendingHosts(hostNames) {
   const uniq = Array.from(new Set(hostNames || [])).filter(Boolean);
   if (!uniq.length) return toast('当前没有待同步主机');
-  runTask('check', uniq.join(','));
+  const target = (_hasGlobalEnvScope() && state.hosts.length > 0 && uniq.length === state.hosts.length) ? 'all' : uniq.join(',');
+  runTask('check', target);
 }
 
 function applyAllPendingHosts() {
@@ -328,6 +335,9 @@ function renderDashboard() {
     dashPendingBtn.classList.toggle('hidden', pl.length === 0);
     dashPendingBtn.textContent = `🚀 一键下发全部待同步 (${pendingHosts} 台)`;
   }
+  const morePendingNote = pendingHosts > pl.length
+    ? `<div class="muted" style="padding:8px 2px 0; text-align:right;">仅展示前 ${pl.length} 台，共 ${pendingHosts} 台待同步，点击「<button class="link-btn" onclick="jumpToPendingHosts()">前往服务器页</button>」查看全部</div>`
+    : '';
   document.getElementById('dash-pending-list').innerHTML = pl.length
     ? pl.map((h) => `
       <div class="topo-detail-item" style="align-items:center;">
@@ -341,7 +351,7 @@ function renderDashboard() {
           <button class="btn btn-default btn-xs" onclick="openHostPreview('${escJs(h.name)}')">看差异</button>
           <button class="btn btn-danger btn-xs" onclick="confirmApply('${escJs(h.name)}')">下发</button>
         </span>
-      </div>`).join('')
+      </div>`).join('') + morePendingNote
     : '<div class="muted" style="padding:8px 0;">✅ 所有纳管服务器的策略均已与当前控制台配置完全同步，无遗漏或待下发主机。</div>';
 
   const renderBars = (items, labelFn, danger = false) => {
@@ -512,6 +522,7 @@ function renderHosts() {
         <td>
           <span class="badge badge-${esc(syncSt)}" style="cursor:pointer;" onclick="openHostPreview('${escJs(h.name)}')" title="点击查看此主机策略同步详情">${SYNC_LABELS[syncSt] || esc(syncSt)}</span>
           ${h.sync_diff_summary && syncSt !== 'synced' ? `<div class="muted">${esc(h.sync_diff_summary)}</div>` : ''}
+          ${syncSt === 'synced' && hs === 'offline' ? '<div class="muted" style="color:#dc2626;">⚠️ 节点当前失联，恢复后建议审计核验</div>' : ''}
           ${appliedMeta}
         </td>
         <td>${tags}</td>
@@ -569,8 +580,10 @@ function openHostPreview(hostName) {
     let rSt = syncSt === 'synced' ? 'synced' : (syncSt === 'never_applied' ? 'not_applied' : (syncSt === 'drift' ? 'drift' : (syncSt === 'unknown_baseline' ? 'unknown_baseline' : 'synced')));
     if (r.policy_id != null && ruleStatuses[String(r.policy_id)]) {
       rSt = ruleStatuses[String(r.policy_id)];
-    } else if (r.name === 'ssh-from-mgmt' && hsync.diff && (hsync.diff.base_changed || []).some((x) => x.includes('mgmt_net') || x.includes('SSH'))) {
-      rSt = 'modified';
+    } else if (r.name === 'ssh-from-mgmt' && ruleStatuses.__ssh_baseline__) {
+      rSt = ruleStatuses.__ssh_baseline__;
+    } else if (r.name && r.name.startsWith('intra-env-') && ruleStatuses.__intra_env__) {
+      rSt = ruleStatuses.__intra_env__;
     }
     return `
       <tr>
@@ -790,8 +803,10 @@ function renderPolicyDeployCell(p) {
   if (st === 'synced') pillText = `✅ 已下发 ${synced}/${total} 台`;
   else if (st === 'partial') pillText = `⏳ 已下发 ${synced}/${total} 台 · ${pend} 待同步`;
   else if (st === 'outdated') pillText = stale > 0 && synced === total ? `⏳ ${stale} 台待撤除` : `⏳ 有变更待下发 (${pend} 台)`;
+  else if (st === 'unknown_baseline') pillText = `❓ 需建立基线 (${ds.unknown_baseline_count || pend}/${total} 台)`;
   else if (st === 'not_applied') pillText = `⚠️ 未下发 0/${total} 台`;
   else if (st === 'drift') pillText = `⚠️ 主机漂移 (${ds.drift_count || pend} 台)`;
+  else if (st === 'out_of_scope') pillText = '🔒 非当前环境范围';
   else if (st === 'orphan') pillText = '⚪ 无匹配主机 (0)';
   else if (st === 'pending_disable') pillText = `⚠️ 已停用 · ${stale} 台仍生效`;
   else pillText = '已停用';
@@ -1030,7 +1045,13 @@ function openBaselineDeployModal() {
   } else {
     empty.classList.add('hidden');
     tbody.innerHTML = state.hosts.map((h) => {
-      const st = pendingSet.has(h.name) ? (h.sync_status === 'drift' ? 'drift' : (h.sync_status === 'never_applied' ? 'not_applied' : 'outdated')) : 'synced';
+      const st = pendingSet.has(h.name)
+        ? (h.sync_status === 'drift'
+          ? 'drift'
+          : (h.sync_status === 'never_applied'
+            ? 'not_applied'
+            : (h.sync_status === 'unknown_baseline' ? 'unknown_baseline' : 'outdated')))
+        : 'synced';
       const timeTxt = h.applied_at
         ? `${fmtTime(h.applied_at)}${h.applied_task_id ? ` · <button class="link-btn" onclick="openLogDrawer(${h.applied_task_id})">任务 #${h.applied_task_id}</button>` : ''}`
         : '<span class="muted">从未下发</span>';
@@ -1351,8 +1372,12 @@ function searchTopoNode() {
 function openChangeModal() {
   const sel = document.getElementById('change-target');
   const pend = (state.syncSummary && state.syncSummary.pending_host_names) || state.hosts.filter((h) => h.needs_apply).map((h) => h.name);
-  const pendOpt = pend.length ? `<option value="${esc(pend.join(','))}">⏳ 仅待同步服务器 (${pend.length} 台)</option>` : '';
-  sel.innerHTML = pendOpt + `<option value="all">全部服务器</option>` + state.envs.map((e) => `<option value="env:${esc(e.code)}">环境：${esc(e.name)}</option>`).join('');
+  const allPendingGlobal = _hasGlobalEnvScope() && state.hosts.length > 0 && pend.length === state.hosts.length;
+  const pendOpt = pend.length && !allPendingGlobal
+    ? `<option value="${esc(pend.join(','))}">⏳ 仅待同步服务器 (${pend.length} 台)</option>`
+    : '';
+  const allLabel = allPendingGlobal ? `全部服务器（全部 ${pend.length} 台待同步）` : '全部服务器';
+  sel.innerHTML = pendOpt + `<option value="all">${allLabel}</option>` + state.envs.map((e) => `<option value="env:${esc(e.code)}">环境：${esc(e.name)}</option>`).join('');
   document.getElementById('change-modal').classList.remove('hidden');
 }
 async function createManualSnapshot() {

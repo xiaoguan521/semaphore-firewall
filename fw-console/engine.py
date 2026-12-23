@@ -1,10 +1,32 @@
+import copy
 import hashlib
 import ipaddress
 import json
+import os
 import re
+import threading
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import db
+
+_CACHE_LOCK = threading.Lock()
+_PLAN_CACHE: Dict[Tuple[str, int, int], Dict[str, Any]] = {}
+_SYNC_CACHE: Dict[Tuple[Tuple[str, int, int], Tuple[str, ...]], Dict[str, Any]] = {}
+
+
+def _db_cache_key() -> Tuple[str, int, int]:
+    path_s = str(db.DB_PATH)
+    try:
+        mtime_ns = os.stat(path_s).st_mtime_ns
+    except OSError:
+        mtime_ns = 0
+    return (path_s, db.get_write_seq(), mtime_ns)
+
+
+def invalidate_plan_cache() -> None:
+    with _CACHE_LOCK:
+        _PLAN_CACHE.clear()
+        _SYNC_CACHE.clear()
 
 
 def _parse_port_ranges(ports: List[Any]) -> List[Tuple[int, int]]:
@@ -96,6 +118,12 @@ def _match_hosts_fn(hosts: List[Dict[str, Any]]):
 
 
 def compile_firewall_plan() -> Dict[str, Any]:
+    cache_key = _db_cache_key()
+    with _CACHE_LOCK:
+        cached = _PLAN_CACHE.get(cache_key)
+    if cached is not None:
+        return copy.deepcopy(cached)
+
     envs = db.list_environments()
     hosts = db.list_hosts(include_secret=False)
     zones = db.list_zones()
@@ -304,6 +332,7 @@ def compile_firewall_plan() -> Dict[str, Any]:
         pol_rule_buckets: Dict[str, List[Dict[str, Any]]] = {}
         pol_meta_buckets: Dict[str, Dict[str, Any]] = {}
         has_intra_env = False
+        intra_env_cidrs: List[str] = []
         for r in per_host_rules[hname]:
             resolved: List[str] = []
             norm_cidrs_set: Set[str] = set()
@@ -326,6 +355,7 @@ def compile_firewall_plan() -> Dict[str, Any]:
             norm_rules.append(norm_entry)
             if r["name"].startswith("intra-env-"):
                 has_intra_env = True
+                intra_env_cidrs = list(norm_entry["cidrs"])
             pid = r.get("_policy_id")
             if pid is not None:
                 pid_s = str(pid)
@@ -395,6 +425,7 @@ def compile_firewall_plan() -> Dict[str, Any]:
                 "ssh_port": int(h["ssh_port"]),
                 "mgmt_cidrs": mgmt_cidrs_sorted,
                 "intra_env": has_intra_env,
+                "intra_env_cidrs": intra_env_cidrs,
                 "policies": snap_policies,
             },
         }
@@ -501,7 +532,7 @@ def compile_firewall_plan() -> Dict[str, Any]:
                         continue
                     add_edge(sh["name"], dh["name"], p.get("direction", "oneway"), proto, ports, p["name"], external=False, policy_meta=p_meta, action=p_action)
 
-    return {
+    result = {
         "fw_zones": fw_zones,
         "per_host_rules": per_host_rules,
         "matrix": matrix,
@@ -513,6 +544,10 @@ def compile_firewall_plan() -> Dict[str, Any]:
         "global_ssh_port": global_ssh_port,
         "topology": {"envs": envs, "nodes": topo_nodes, "edges": list(edge_map.values())},
     }
+    with _CACHE_LOCK:
+        _PLAN_CACHE.clear()
+        _PLAN_CACHE[cache_key] = result
+    return copy.deepcopy(result)
 
 
 def compute_sync_status(
@@ -522,13 +557,24 @@ def compute_sync_status(
     """Compare each host's last applied firewall plan against the current desired plan,
     returning per-host sync diffs and per-policy deployment coverage across servers.
     """
-    if plan is None:
+    use_cache = plan is None
+    db_key: Optional[Tuple[str, int, int]] = None
+    env_key: Tuple[str, ...] = ("*",)
+    if use_cache:
+        db_key = _db_cache_key()
+        if allowed_envs is not None and "*" not in allowed_envs:
+            env_key = tuple(sorted(set(allowed_envs)))
+        with _CACHE_LOCK:
+            cached_sync = _SYNC_CACHE.get((db_key, env_key))
+        if cached_sync is not None:
+            return copy.deepcopy(cached_sync)
         plan = compile_firewall_plan()
 
     all_hosts = db.list_hosts(include_secret=False)
     policies = db.list_policies()
-    if allowed_envs is not None and "*" not in allowed_envs:
-        allowed_set = set(allowed_envs)
+    is_env_restricted = allowed_envs is not None and "*" not in allowed_envs
+    if is_env_restricted:
+        allowed_set = set(allowed_envs or [])
         hosts = [h for h in all_hosts if h["env_code"] in allowed_set]
     else:
         hosts = all_hosts
@@ -590,18 +636,36 @@ def compute_sync_status(
         removed: List[Dict[str, Any]] = []
         base_changed: List[str] = []
         rule_statuses: Dict[str, str] = {}
+        now_intra = bool(desired_snap.get("intra_env", False))
 
-        if sync_status == "never_applied":
-            for pid_s, dp in desired_pols.items():
-                added.append({"id": dp["id"], "name": dp["name"], "action": dp["action"]})
-                rule_statuses[pid_s] = "not_applied"
-            diff_summary = f"从未下发（待下发 {len(desired_pols)} 条策略 + SSH 基线）" if desired_pols else "从未下发（仅 SSH 基线）"
-            baseline_pending.append(hname)
-        elif sync_status == "unknown_baseline":
-            for pid_s in desired_pols:
-                rule_statuses[pid_s] = "unknown_baseline"
-            diff_summary = "升级前已下发，建议安全下发一次以建立精确同步基线"
-            baseline_pending.append(hname)
+        if not applied_plan_sha:
+            if sync_status == "drift":
+                rule_statuses["__ssh_baseline__"] = "drift"
+                if now_intra:
+                    rule_statuses["__intra_env__"] = "drift"
+                for pid_s, dp in desired_pols.items():
+                    if not applied_cfg_sha:
+                        added.append({"id": dp["id"], "name": dp["name"], "action": dp["action"]})
+                    rule_statuses[pid_s] = "drift"
+                diff_summary = h.get("drift_detail") or "主机规则已漂移，请纠偏重载"
+                baseline_pending.append(hname)
+            elif sync_status == "unknown_baseline":
+                rule_statuses["__ssh_baseline__"] = "unknown_baseline"
+                if now_intra:
+                    rule_statuses["__intra_env__"] = "unknown_baseline"
+                for pid_s in desired_pols:
+                    rule_statuses[pid_s] = "unknown_baseline"
+                diff_summary = "升级前已下发，建议安全下发一次以建立精确同步基线"
+                baseline_pending.append(hname)
+            else:
+                rule_statuses["__ssh_baseline__"] = "not_applied"
+                if now_intra:
+                    rule_statuses["__intra_env__"] = "not_applied"
+                for pid_s, dp in desired_pols.items():
+                    added.append({"id": dp["id"], "name": dp["name"], "action": dp["action"]})
+                    rule_statuses[pid_s] = "not_applied"
+                diff_summary = f"从未下发（待下发 {len(desired_pols)} 条策略 + SSH 基线）" if desired_pols else "从未下发（仅 SSH 基线）"
+                baseline_pending.append(hname)
         else:
             for pid_s, dp in desired_pols.items():
                 ap = applied_pols.get(pid_s)
@@ -622,22 +686,40 @@ def compute_sync_status(
                         "action": ap.get("action", "allow"),
                     })
 
+            mgmt_changed = sorted(applied_snap.get("mgmt_cidrs") or []) != sorted(desired_snap.get("mgmt_cidrs") or [])
+            ssh_port_changed = applied_snap.get("ssh_port") != desired_snap.get("ssh_port")
+            was_intra = bool(applied_snap.get("intra_env", False))
+            old_intra_cidrs = sorted(applied_snap.get("intra_env_cidrs") or [])
+            new_intra_cidrs = sorted(desired_snap.get("intra_env_cidrs") or [])
+            intra_cidrs_changed = bool(now_intra and was_intra and old_intra_cidrs and old_intra_cidrs != new_intra_cidrs)
+
             if applied_snap.get("default_policy") != desired_snap.get("default_policy"):
                 base_changed.append(f"兜底策略变更 ({applied_snap.get('default_policy') or '?'} → {desired_snap.get('default_policy')})")
-            if sorted(applied_snap.get("mgmt_cidrs") or []) != sorted(desired_snap.get("mgmt_cidrs") or []):
+            if mgmt_changed:
                 base_changed.append("管理网段 mgmt_net 已变更")
-            if applied_snap.get("ssh_port") != desired_snap.get("ssh_port"):
+            if ssh_port_changed:
                 base_changed.append(f"SSH 端口变更 ({applied_snap.get('ssh_port')} → {desired_snap.get('ssh_port')})")
             if bool(applied_snap.get("log_drops", True)) != bool(desired_snap.get("log_drops", True)):
                 base_changed.append("DROP 日志开关已变更")
-            if bool(applied_snap.get("intra_env", False)) != bool(desired_snap.get("intra_env", False)):
+            if was_intra != now_intra:
                 base_changed.append("同环境默认互通已变更")
+            elif intra_cidrs_changed:
+                base_changed.append("同环境互通成员网段已变更")
 
-            ssh_base_ok = (
-                sync_status != "drift"
-                and sorted(applied_snap.get("mgmt_cidrs") or []) == sorted(desired_snap.get("mgmt_cidrs") or [])
-                and applied_snap.get("ssh_port") == desired_snap.get("ssh_port")
-            )
+            if mgmt_changed or ssh_port_changed:
+                rule_statuses["__ssh_baseline__"] = "modified"
+            else:
+                rule_statuses["__ssh_baseline__"] = "drift" if sync_status == "drift" else "synced"
+
+            if now_intra:
+                if not was_intra:
+                    rule_statuses["__intra_env__"] = "added"
+                elif intra_cidrs_changed:
+                    rule_statuses["__intra_env__"] = "modified"
+                else:
+                    rule_statuses["__intra_env__"] = "drift" if sync_status == "drift" else "synced"
+
+            ssh_base_ok = sync_status != "drift" and not mgmt_changed and not ssh_port_changed
             if ssh_base_ok:
                 baseline_synced += 1
             else:
@@ -678,6 +760,16 @@ def compute_sync_status(
             },
             "rule_statuses": rule_statuses,
         }
+
+    # Precompute global policy host presence for env-restricted RBAC out_of_scope detection
+    global_policy_pids: Set[str] = set()
+    if is_env_restricted:
+        for ah in all_hosts:
+            ah_desired = (desired_meta_map.get(ah["name"]) or {}).get("desired_policies") or {}
+            global_policy_pids.update(ah_desired.keys())
+            ah_snap = ah.get("applied_policies") if isinstance(ah.get("applied_policies"), dict) else {}
+            ah_pols = ah_snap.get("policies") if isinstance(ah_snap.get("policies"), dict) else {}
+            global_policy_pids.update(ah_pols.keys())
 
     # Per-policy deployment coverage
     policy_sync: Dict[str, Dict[str, Any]] = {}
@@ -750,18 +842,21 @@ def compute_sync_status(
             pending_hosts = [e["name"] for e in entries if e["status"] != "synced"]
             all_target_hosts = [e["name"] for e in entries if e["role"] != "stale_remove"]
             if active_targets == 0 and stale_c == 0:
-                p_status = "orphan"
+                p_status = "out_of_scope" if (is_env_restricted and pid_s in global_policy_pids) else "orphan"
             elif synced_c == active_targets and stale_c == 0:
                 p_status = "synced"
                 synced_policies += 1
             elif synced_c > 0:
                 p_status = "partial"
                 pending_policies += 1
-            elif drift_c == active_targets and stale_c == 0:
-                p_status = "drift"
-                pending_policies += 1
             elif outdated_c > 0 or stale_c > 0:
                 p_status = "outdated"
+                pending_policies += 1
+            elif drift_c > 0:
+                p_status = "drift"
+                pending_policies += 1
+            elif unknown_c > 0:
+                p_status = "unknown_baseline"
                 pending_policies += 1
             else:
                 p_status = "not_applied"
@@ -821,7 +916,7 @@ def compute_sync_status(
                 "hosts": entries,
             }
 
-    return {
+    res = {
         "hosts": host_sync,
         "policies": policy_sync,
         "baseline_ssh": {
@@ -838,6 +933,13 @@ def compute_sync_status(
             "pending_policies": pending_policies,
         },
     }
+    if use_cache and db_key is not None:
+        with _CACHE_LOCK:
+            for k in [k for k in _SYNC_CACHE if k[0] != db_key]:
+                _SYNC_CACHE.pop(k, None)
+            _SYNC_CACHE[(db_key, env_key)] = res
+        return copy.deepcopy(res)
+    return res
 
 
 # --- Area 1: Policy Conflict / Redundancy / Orphan / Zombie Analyzer ---
