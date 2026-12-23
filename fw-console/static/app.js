@@ -465,9 +465,24 @@ function analyzeAndShow() {
 function renderPolicies() {
   const tbody = document.getElementById('policies-tbody');
   const empty = document.getElementById('policies-empty');
-  if (!state.policies.length) { tbody.innerHTML = ''; empty.classList.remove('hidden'); return; }
   empty.classList.add('hidden');
-  tbody.innerHTML = state.policies.map((p, idx) => {
+
+  const mgmtZone = state.zones.find((z) => z.name === 'mgmt_net');
+  const mgmtCidrs = mgmtZone && mgmtZone.cidrs && mgmtZone.cidrs.length ? mgmtZone.cidrs.join(', ') : '未配置';
+  const baseRow = `
+    <tr style="background:#f8fafc;">
+      <td><code>#0</code> <span class="tag tag-gray">内置</span></td>
+      <td><input type="checkbox" checked disabled /></td>
+      <td><span class="badge badge-allow">ALLOW</span></td>
+      <td><strong>基线：管理网段 SSH 放行</strong><div class="muted">永远排在最前，防止管理锁死（来源：${esc(mgmtCidrs)}）</div></td>
+      <td><div class="flow-pill"><span class="tag">地址簿: mgmt_net</span> <span class="arrow-oneway">──▶ 单向</span> <span class="tag tag-gray">全部主机</span></div></td>
+      <td><code>TCP : 各机SSH端口</code></td>
+      <td><span class="muted">内置</span></td>
+      <td><button class="btn btn-default btn-xs" onclick="openZoneModal('mgmt_net')">编辑 mgmt_net</button></td>
+    </tr>
+  `;
+
+  const customRows = state.policies.map((p, idx) => {
     const act = p.action || 'allow';
     const arrow = p.direction === 'bidirectional' ? '<span class="arrow-bi">⇄ 双向</span>' : '<span class="arrow-oneway">──▶ 单向</span>';
     const sameTag = p.same_env_only ? '<span class="tag tag-gray">仅同环境</span>' : '';
@@ -498,6 +513,34 @@ function renderPolicies() {
       </tr>
     `;
   }).join('');
+
+  const intraRows = state.envs.filter((e) => e.intra_allow_all).map((e) => `
+    <tr style="background:#f8fafc;">
+      <td><code>#9999</code> <span class="tag tag-gray">内置</span></td>
+      <td><input type="checkbox" checked disabled /></td>
+      <td><span class="badge badge-allow">ALLOW</span></td>
+      <td><strong>环境内默认互通：${esc(e.name)}</strong><div class="muted">由「环境与隔离域」开关自动生成</div></td>
+      <td><div class="flow-pill">${envBadge(e.code)} <span class="arrow-bi">⇄ 双向</span> ${envBadge(e.code)}</div></td>
+      <td><code>ANY (全部)</code></td>
+      <td><span class="muted">内置</span></td>
+      <td><button class="btn btn-default btn-xs" onclick="openEnvModal('${esc(e.code)}')">调整开关</button></td>
+    </tr>
+  `).join('');
+
+  const dropRow = `
+    <tr style="background:#fef2f2;">
+      <td><code>#END</code> <span class="tag tag-gray">兜底</span></td>
+      <td><input type="checkbox" checked disabled /></td>
+      <td><span class="badge badge-deny">DROP</span></td>
+      <td><strong>默认拒绝所有未匹配入站（跨环境自动隔离）</strong><div class="muted">nftables input 链 policy drop；未命中上方任何放行规则的流量一律丢弃并限速记日志</div></td>
+      <td><div class="flow-pill"><span class="tag tag-gray">任意来源 (any)</span> <span class="arrow-oneway">──▶</span> <span class="tag tag-gray">全部主机</span></div></td>
+      <td><code>ANY (全部)</code></td>
+      <td><span class="muted">兜底</span></td>
+      <td><span class="muted">不可删除</span></td>
+    </tr>
+  `;
+
+  tbody.innerHTML = baseRow + customRows + intraRows + dropRow;
 }
 
 async function movePolicy(idx, delta) {
