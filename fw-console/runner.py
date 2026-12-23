@@ -215,11 +215,16 @@ def compile_firewall_plan() -> Dict[str, Any]:
                     "_desc": f"同环境({env_obj['name']})内默认互通",
                 })
 
-    # Environment isolation matrix (only ALLOW policies open cells)
+    default_policy = (settings.get("fw_default_policy", "accept") or "accept").lower()
+    if default_policy not in ("accept", "drop"):
+        default_policy = "accept"
+
+    # Environment isolation matrix (supports both accept and drop default policy modes)
     env_codes = [e["code"] for e in envs]
     matrix: Dict[str, Dict[str, List[str]]] = {a: {b: [] for b in env_codes} for a in env_codes}
+    matrix_deny: Dict[str, Dict[str, List[str]]] = {a: {b: [] for b in env_codes} for a in env_codes}
     for e in envs:
-        if e["intra_allow_all"]:
+        if e["intra_allow_all"] and default_policy == "drop":
             matrix[e["code"]][e["code"]].append("同环境全通")
 
     def envs_of_obj(obj_type: str, obj_value: str) -> List[str]:
@@ -233,7 +238,7 @@ def compile_firewall_plan() -> Dict[str, Any]:
         return []
 
     for p in policies:
-        if not p.get("enabled", True) or p.get("action", "allow") == "deny":
+        if not p.get("enabled", True):
             continue
         if p["src_type"] in ("any", "zone"):
             continue
@@ -241,14 +246,15 @@ def compile_firewall_plan() -> Dict[str, Any]:
         d_envs = envs_of_obj(p["dst_type"], p["dst_value"])
         port_txt = f"{p['proto'].upper()}:{','.join(map(str, p['ports']))}" if p.get("ports") else p["proto"].upper()
         tag_str = f"{p['name']}({port_txt})"
+        target_mat = matrix_deny if p.get("action", "allow") == "deny" else matrix
         for se in s_envs:
             for de in d_envs:
                 if p.get("same_env_only") and se != de:
                     continue
-                if tag_str not in matrix[se][de]:
-                    matrix[se][de].append(tag_str)
-                if p.get("direction") == "bidirectional" and tag_str not in matrix[de][se]:
-                    matrix[de][se].append(tag_str)
+                if tag_str not in target_mat[se][de]:
+                    target_mat[se][de].append(tag_str)
+                if p.get("direction") == "bidirectional" and tag_str not in target_mat[de][se]:
+                    target_mat[de][se].append(tag_str)
 
     global_ssh_port = int(settings.get("fw_ssh_port", "22"))
     host_preview: Dict[str, List[Dict[str, Any]]] = {}
@@ -382,6 +388,8 @@ def compile_firewall_plan() -> Dict[str, Any]:
         "fw_zones": fw_zones,
         "per_host_rules": per_host_rules,
         "matrix": matrix,
+        "matrix_deny": matrix_deny,
+        "default_policy": default_policy,
         "envs": envs,
         "host_preview": host_preview,
         "global_ssh_port": global_ssh_port,
@@ -607,7 +615,20 @@ def trace_packet(src_ip: str, dst_ip: str, proto: str = "tcp", port: int = 80) -
             "reason": f"命中 {dst_env['name']} 同环境默认互通", "steps": steps,
         }
 
-    # Step 5: Default DROP
+    # Step 5: Default policy (accept = 隔离模式默认放行, drop = 白名单模式默认拒绝)
+    settings = db.get_all_settings()
+    default_policy = (settings.get("fw_default_policy", "accept") or "accept").lower()
+    if default_policy == "accept":
+        reason = f"未命中任何 DENY 策略（{proto.upper()}:{port}），触发默认放行 (policy accept)"
+        steps.append({"stage": "默认策略 (policy accept)", "detail": reason})
+        return {
+            "verdict": "ALLOW",
+            "matched_rule": {"id": None, "priority": None, "name": "default-accept", "action": "allow"},
+            "src_host": src_host["name"] if src_host else src_ip_real,
+            "dst_host": dst_host["name"],
+            "reason": reason,
+            "steps": steps,
+        }
     if src_host and src_host["env_code"] != dst_host["env_code"]:
         reason = f"跨环境严格隔离（{src_host['env_code']} → {dst_host['env_code']} 未命中任何放行策略），触发默认拒绝 (DROP)"
     else:
@@ -731,11 +752,15 @@ def _build_runtime_dir() -> Path:
         ini_sections.append(f"[{gname}]\n" + "\n".join(members))
     (inv_dir / "hosts.ini").write_text("\n\n".join(ini_sections) + "\n", encoding="utf-8")
 
+    default_policy = (settings.get("fw_default_policy", "accept") or "accept").lower()
+    if default_policy not in ("accept", "drop"):
+        default_policy = "accept"
     all_vars = {
         "fw_zones": plan["fw_zones"],
         "fw_ssh_port": global_ssh_port,
         "fw_rollback_seconds": int(settings.get("fw_rollback_seconds", "180")),
         "fw_log_drops": settings.get("fw_log_drops", "true").lower() == "true",
+        "fw_default_policy": default_policy,
         "fw_baseline_rules": [
             {"name": "ssh-from-mgmt", "action": "allow", "proto": "tcp", "ports": ["{{ fw_ssh_port | default(22) }}"], "sources": ["mgmt_net"]}
         ],

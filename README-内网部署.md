@@ -164,6 +164,7 @@ tar -czf fw-console-backup-$(date +%F).tar.gz data/fw-console .env
 
 ## 七、已知边界
 
+- **默认隔离模式（`policy accept`）**：默认全部互通，通过预置且可开关/编辑的跨环境 `DENY` 规则实现 `prod`/`qa`/`test` 隔离，`infra`（Harbor/Jenkins/GitLab）天然与各环境互通；如需白名单模式可在「访问策略」顶部切换为 `policy drop`。
 - **只管宿主机入站（`input`）**：不碰 `forward` / `nat`，不破坏 Docker / K8s 网络；Docker `-p` 映射端口走 `FORWARD`，建议改为绑 `127.0.0.1` 或另行维护 `DOCKER-USER`。
 - **`mgmt_net` 仅放行 SSH**：`mgmt_net` 自动放行被管主机的真实 SSH 端口，但控制台自身 `3001` 及其他管理/业务端口仍需交付人员在「访问策略」中单独放行。
 - **SSH 指纹校验**：首次内网摸底后，建议固化 `known_hosts` 并在 **「变更审批与快照」** 中开启 **`SSH 指纹校验`**。

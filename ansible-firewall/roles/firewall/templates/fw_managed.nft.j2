@@ -15,7 +15,7 @@ table inet {{ fw_table }} {
     }
 
     chain input {
-        type filter hook input priority 0; policy drop;
+        type filter hook input priority 0; policy {{ fw_default_policy | default('accept') }};
 
         iif "lo" accept
         ct state established,related accept
@@ -46,19 +46,20 @@ table inet {{ fw_table }} {
 {%     set port_match = 'meta l4proto ' ~ rule.proto ~ ' ' %}
 {%   endif %}
 {%   set rule_action = 'drop' if (rule.action | default('allow')) == 'deny' else 'accept' %}
+{%   set deny_log = ('limit rate 5/minute log prefix "fw_managed drop: " level info ') if (rule_action == 'drop' and fw_log_drops) else '' %}
 {%   if 'any' in addrs %}
-        {{ port_match }}counter {{ rule_action }} comment "{{ rule.name }}"
+        {{ port_match }}{{ deny_log }}counter {{ rule_action }} comment "{{ rule.name }}"
 {%   else %}
 {#     逐网段展开而非合并进匿名集合，避免跨地址簿网段重叠时老版本 nft 报 conflicting intervals #}
 {%     for addr in v4 %}
-        ip saddr {{ addr }} {{ port_match }}counter {{ rule_action }} comment "{{ rule.name }}"
+        ip saddr {{ addr }} {{ port_match }}{{ deny_log }}counter {{ rule_action }} comment "{{ rule.name }}"
 {%     endfor %}
 {%     for addr in v6 %}
-        ip6 saddr {{ addr }} {{ port_match }}counter {{ rule_action }} comment "{{ rule.name }}"
+        ip6 saddr {{ addr }} {{ port_match }}{{ deny_log }}counter {{ rule_action }} comment "{{ rule.name }}"
 {%     endfor %}
 {%   endif %}
 {% endfor %}
-{% if fw_log_drops %}
+{% if fw_log_drops and (fw_default_policy | default('accept')) == 'drop' %}
         limit rate 5/minute log prefix "fw_managed drop: " level info
 {% endif %}
     }

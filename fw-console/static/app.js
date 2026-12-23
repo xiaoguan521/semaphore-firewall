@@ -15,6 +15,8 @@ const state = {
   users: [],
   auditLogs: [],
   matrix: {},
+  matrixDeny: {},
+  defaultPolicy: 'accept',
   hostPreview: {},
   topology: { envs: [], nodes: [], edges: [] },
   activeEnvFilter: 'all',
@@ -112,6 +114,8 @@ async function loadAll() {
   state.blockHistory = blockHistory.items || [];
   state.settings = settings || {};
   state.matrix = matrixData.matrix || {};
+  state.matrixDeny = matrixData.matrix_deny || {};
+  state.defaultPolicy = matrixData.default_policy || state.settings.fw_default_policy || 'accept';
   state.hostPreview = matrixData.host_preview || {};
   state.topology = matrixData.topology || { envs: [], nodes: [], edges: [] };
   state.dashboard = dash;
@@ -431,16 +435,46 @@ async function deleteEnv(code) {
 function renderMatrix() {
   const wrap = document.getElementById('matrix-wrap');
   if (!state.envs.length) return (wrap.innerHTML = '');
+  const isAccept = (state.defaultPolicy || 'accept') === 'accept';
+  const sel = document.getElementById('fw-default-policy-select');
+  if (sel) sel.value = isAccept ? 'accept' : 'drop';
+  const hint = document.getElementById('default-policy-hint');
+  if (hint) {
+    hint.innerHTML = isAccept
+      ? '当前：<strong>隔离模式（默认放行 accept）</strong> — 仅拦截上方启用的 DENY 规则与应急封 IP，公共基础服务/K8s/业务端口默认互通'
+      : '当前：<strong>严格模式（默认拒绝 drop）</strong> — 未命中任何放行策略的入站流量一律阻断并限速记日志';
+  }
   const head = `<tr><th>源环境 ↘ 目标环境</th>${state.envs.map((e) => `<th>${envBadge(e.code)}</th>`).join('')}</tr>`;
   const rows = state.envs.map((src) => {
     const cells = state.envs.map((dst) => {
-      const items = (state.matrix[src.code] && state.matrix[src.code][dst.code]) || [];
-      if (!items.length) return `<td class="matrix-cell-deny">🔒 隔离拒绝</td>`;
-      return `<td class="${src.code === dst.code ? 'matrix-cell-self' : 'matrix-cell-allow'}">${items.map((x) => `<span class="matrix-item">➡️ ${esc(x)}</span>`).join('')}</td>`;
+      const allowItems = (state.matrix[src.code] && state.matrix[src.code][dst.code]) || [];
+      const denyItems = (state.matrixDeny[src.code] && state.matrixDeny[src.code][dst.code]) || [];
+      if (isAccept) {
+        if (denyItems.length) {
+          return `<td class="matrix-cell-deny">${denyItems.map((x) => `<span class="matrix-item">🔒 ${esc(x)}</span>`).join('')}</td>`;
+        }
+        if (allowItems.length) {
+          return `<td class="${src.code === dst.code ? 'matrix-cell-self' : 'matrix-cell-allow'}">${allowItems.map((x) => `<span class="matrix-item">➡️ ${esc(x)}</span>`).join('')}</td>`;
+        }
+        return `<td class="${src.code === dst.code ? 'matrix-cell-self' : 'matrix-cell-allow'}"><span class="matrix-item">✅ 默认互通</span></td>`;
+      }
+      if (!allowItems.length) return `<td class="matrix-cell-deny">🔒 隔离拒绝</td>`;
+      return `<td class="${src.code === dst.code ? 'matrix-cell-self' : 'matrix-cell-allow'}">${allowItems.map((x) => `<span class="matrix-item">➡️ ${esc(x)}</span>`).join('')}</td>`;
     }).join('');
     return `<tr><th>${envBadge(src.code)}</th>${cells}</tr>`;
   }).join('');
   wrap.innerHTML = `<table class="matrix-table"><thead>${head}</thead><tbody>${rows}</tbody></table>`;
+}
+
+async function saveDefaultPolicy(val) {
+  try {
+    await api('/api/settings', { method: 'PUT', body: JSON.stringify({ fw_default_policy: val }) });
+    toast(val === 'accept' ? '已切换为：隔离模式（默认放行 accept）' : '已切换为：严格模式（默认拒绝 drop）');
+    await loadAll();
+  } catch (e) {
+    toast(e.message);
+    await loadAll();
+  }
 }
 
 function analyzeAndShow() {
@@ -514,7 +548,8 @@ function renderPolicies() {
     `;
   }).join('');
 
-  const intraRows = state.envs.filter((e) => e.intra_allow_all).map((e) => `
+  const isAccept = (state.defaultPolicy || 'accept') === 'accept';
+  const intraRows = isAccept ? '' : state.envs.filter((e) => e.intra_allow_all).map((e) => `
     <tr style="background:#f8fafc;">
       <td><code>#9999</code> <span class="tag tag-gray">内置</span></td>
       <td><input type="checkbox" checked disabled /></td>
@@ -527,20 +562,31 @@ function renderPolicies() {
     </tr>
   `).join('');
 
-  const dropRow = `
+  const endRow = isAccept ? `
+    <tr style="background:#f0fdf4;">
+      <td><code>#END</code> <span class="tag tag-gray">兜底</span></td>
+      <td><input type="checkbox" checked disabled /></td>
+      <td><span class="badge badge-allow">ACCEPT</span></td>
+      <td><strong>默认放行所有未匹配入站（隔离模式）</strong><div class="muted">nftables input 链 policy accept；仅拦截上方启用的 DENY 规则与应急封 IP（公共基础服务/K8s/同环境默认互通）</div></td>
+      <td><div class="flow-pill"><span class="tag tag-gray">任意来源 (any)</span> <span class="arrow-oneway">──▶</span> <span class="tag tag-gray">全部主机</span></div></td>
+      <td><code>ANY (全部)</code></td>
+      <td><span class="muted">兜底</span></td>
+      <td><span class="muted">上方切换模式</span></td>
+    </tr>
+  ` : `
     <tr style="background:#fef2f2;">
       <td><code>#END</code> <span class="tag tag-gray">兜底</span></td>
       <td><input type="checkbox" checked disabled /></td>
       <td><span class="badge badge-deny">DROP</span></td>
-      <td><strong>默认拒绝所有未匹配入站（跨环境自动隔离）</strong><div class="muted">nftables input 链 policy drop；未命中上方任何放行规则的流量一律丢弃并限速记日志</div></td>
+      <td><strong>默认拒绝所有未匹配入站（严格白名单模式）</strong><div class="muted">nftables input 链 policy drop；未命中上方任何放行规则的流量一律丢弃并限速记日志</div></td>
       <td><div class="flow-pill"><span class="tag tag-gray">任意来源 (any)</span> <span class="arrow-oneway">──▶</span> <span class="tag tag-gray">全部主机</span></div></td>
       <td><code>ANY (全部)</code></td>
       <td><span class="muted">兜底</span></td>
-      <td><span class="muted">不可删除</span></td>
+      <td><span class="muted">上方切换模式</span></td>
     </tr>
   `;
 
-  tbody.innerHTML = baseRow + customRows + intraRows + dropRow;
+  tbody.innerHTML = baseRow + customRows + intraRows + endRow;
 }
 
 async function movePolicy(idx, delta) {

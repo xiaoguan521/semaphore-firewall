@@ -282,6 +282,22 @@
         <!-- 策略分析告警栏 -->
         <div id="policy-analysis-bar" class="analysis-bar hidden"></div>
 
+        <!-- 默认兜底模式切换 -->
+        <div class="card" style="padding:12px 16px;">
+          <div class="settings-row">
+            <div>
+              <strong>🛡️ 默认兜底策略</strong>
+              <div class="muted" id="default-policy-hint">当前：<strong>隔离模式（默认放行 accept）</strong> — 仅拦截上方启用的 DENY 规则与应急封 IP，公共基础服务/K8s/业务端口默认互通</div>
+            </div>
+            <div class="settings-controls">
+              <select id="fw-default-policy-select" onchange="saveDefaultPolicy(this.value)" style="min-width:250px;">
+                <option value="accept">🟢 隔离模式：默认放行（推荐，按 DENY 隔离）</option>
+                <option value="drop">🔴 严格模式：默认拒绝（白名单，未放行全拦）</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
         <!-- 环境隔离矩阵 -->
         <div class="card">
           <h3 class="card-title">环境间隔离矩阵（行 = 源环境，列 = 目标环境）</h3>
@@ -841,6 +857,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=20261223i"></script>
+  <script src="/static/app.js?v=20261223j"></script>
 </body>
 </html>

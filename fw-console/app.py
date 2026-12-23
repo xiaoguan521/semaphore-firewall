@@ -201,6 +201,7 @@ class SettingsReq(BaseModel):
     fw_ssh_port: Optional[int] = None
     fw_rollback_seconds: Optional[int] = None
     fw_log_drops: Optional[bool] = None
+    fw_default_policy: Optional[str] = None
     schedule_enabled: Optional[bool] = None
     schedule_hour: Optional[int] = None
     schedule_minute: Optional[int] = None
@@ -487,6 +488,8 @@ def api_matrix(user: Dict[str, Any] = Depends(require_auth)):
         return {
             "envs": plan["envs"],
             "matrix": plan["matrix"],
+            "matrix_deny": plan["matrix_deny"],
+            "default_policy": plan["default_policy"],
             "host_preview": plan["host_preview"],
             "topology": plan["topology"],
         }
@@ -498,6 +501,8 @@ def api_matrix(user: Dict[str, Any] = Depends(require_auth)):
     return {
         "envs": envs_f,
         "matrix": plan["matrix"],
+        "matrix_deny": plan["matrix_deny"],
+        "default_policy": plan["default_policy"],
         "host_preview": hp_f,
         "topology": {"envs": envs_f, "nodes": nodes_f, "edges": edges_f},
     }
@@ -773,6 +778,11 @@ def api_update_settings(req: SettingsReq, user: Dict[str, Any] = Depends(require
     if req.fw_ssh_port is not None: updates["fw_ssh_port"] = str(req.fw_ssh_port)
     if req.fw_rollback_seconds is not None: updates["fw_rollback_seconds"] = str(req.fw_rollback_seconds)
     if req.fw_log_drops is not None: updates["fw_log_drops"] = "true" if req.fw_log_drops else "false"
+    if req.fw_default_policy is not None:
+        dp = req.fw_default_policy.strip().lower()
+        if dp not in ("accept", "drop"):
+            raise HTTPException(status_code=400, detail="兜底策略仅支持 accept 或 drop")
+        updates["fw_default_policy"] = dp
     if req.schedule_enabled is not None: updates["schedule_enabled"] = "true" if req.schedule_enabled else "false"
     if req.schedule_hour is not None: updates["schedule_hour"] = str(req.schedule_hour)
     if req.schedule_minute is not None: updates["schedule_minute"] = str(req.schedule_minute)

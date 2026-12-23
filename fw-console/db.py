@@ -279,6 +279,7 @@ def _seed_defaults(conn: sqlite3.Connection):
         "fw_ssh_port": "22",
         "fw_rollback_seconds": "180",
         "fw_log_drops": "true",
+        "fw_default_policy": "accept",
         "schedule_enabled": "false",
         "schedule_hour": "3",
         "schedule_minute": "0",
@@ -349,6 +350,27 @@ def _seed_defaults(conn: sqlite3.Connection):
             conn.execute(
                 "INSERT OR IGNORE INTO zones(name, label, cidrs_json, description, updated_at) VALUES (?, ?, ?, ?, ?)",
                 (name, label, json.dumps(cidrs or [], ensure_ascii=False), desc, now),
+            )
+
+    # Seed default toggleable cross-environment isolation rules (infra stays reachable)
+    pcount = conn.execute("SELECT COUNT(*) FROM policies").fetchone()[0]
+    if pcount == 0:
+        default_policies = [
+            (50, "deny", "生产 ↔ 质检 默认隔离", "bidirectional", "env", "prod", "env", "qa", 0, "any", "[]", 1,
+             "跨环境默认隔离（公共基础设施 infra 不受影响，可随时停用或修改）"),
+            (60, "deny", "生产 ↔ 测试 默认隔离", "bidirectional", "env", "prod", "env", "test", 0, "any", "[]", 1,
+             "跨环境默认隔离（公共基础设施 infra 不受影响，可随时停用或修改）"),
+            (70, "deny", "质检 ↔ 测试 默认隔离", "bidirectional", "env", "qa", "env", "test", 0, "any", "[]", 1,
+             "跨环境默认隔离（公共基础设施 infra 不受影响，可随时停用或修改）"),
+        ]
+        for prio, act, name, direction, st, sv, dt, dv, same_env, proto, ports_json, enabled, desc in default_policies:
+            conn.execute(
+                """
+                INSERT INTO policies(priority, action, name, direction, src_type, src_value, dst_type, dst_value,
+                    same_env_only, proto, ports_json, enabled, description, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (prio, act, name, direction, st, sv, dt, dv, same_env, proto, ports_json, enabled, desc, now, now),
             )
 
 
