@@ -23,8 +23,9 @@
             timeout = float(sys.argv[4])
 
             target_ips = {t["ip"]: t["name"] for t in targets if t["name"] != host}
+            port_set = {int(p) for p in ports}
 
-            # 1. 被动采集当前活跃连接（零额外发包）
+            # 1. 被动采集当前活跃连接（零额外发包；高端口如金仓 54321 若在探测列表内也保留）
             active_peers = []
             try:
                 out = subprocess.check_output(["ss", "-tnH", "state", "established"], text=True, stderr=subprocess.DEVNULL)
@@ -42,13 +43,13 @@
                         pip = pip[7:]
                     if pip in target_ips and pport.isdigit():
                         pnum = int(pport)
-                        if pnum < 32768 and (target_ips[pip], pnum) not in seen:
+                        if (pnum < 32768 or pnum in port_set) and (target_ips[pip], pnum) not in seen:
                             seen.add((target_ips[pip], pnum))
                             active_peers.append({"dst": target_ips[pip], "proto": "tcp", "port": pnum})
             except Exception:
                 pass
 
-            # 2. 被动采集本机监听端口
+            # 2. 被动采集本机监听端口（含自定义高端口如金仓 54321）
             listening = []
             try:
                 out = subprocess.check_output(["ss", "-tlnH"], text=True, stderr=subprocess.DEVNULL)
@@ -57,7 +58,7 @@
                     parts = line.split()
                     if len(parts) >= 4 and ":" in parts[3]:
                         p = parts[3].rsplit(":", 1)[1]
-                        if p.isdigit() and int(p) < 32768:
+                        if p.isdigit() and (int(p) < 32768 or int(p) in port_set):
                             lset.add(int(p))
                 listening = sorted(lset)
             except Exception:

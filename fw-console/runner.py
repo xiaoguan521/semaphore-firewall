@@ -741,6 +741,23 @@ def _build_runtime_dir() -> Path:
     host_lines: List[str] = ["[all_managed]"]
     env_groups: Dict[str, List[str]] = {}
 
+    def _dump_host_vars(data: Dict[str, Any]) -> str:
+        class _AnsibleUnsafe(str):
+            pass
+
+        class _SafeDumper(yaml.SafeDumper):
+            pass
+
+        _SafeDumper.add_representer(
+            _AnsibleUnsafe,
+            lambda dumper, val: dumper.represent_scalar("!unsafe", str(val)),
+        )
+        out = dict(data)
+        for key in ("ansible_password", "ansible_become_password"):
+            if key in out and isinstance(out[key], str) and ("{{" in out[key] or "{%" in out[key]):
+                out[key] = _AnsibleUnsafe(out[key])
+        return yaml.dump(out, Dumper=_SafeDumper, allow_unicode=True, sort_keys=False)
+
     for h in hosts:
         hname = h["name"]
         parts = [hname, f"ansible_host={h['ip']}", f"ansible_port={h['ssh_port']}", f"ansible_user={h['ssh_user']}"]
@@ -773,7 +790,7 @@ def _build_runtime_dir() -> Path:
             hv["ansible_port"] = int(h["ssh_port"])
             hv["fw_ssh_port"] = int(h["ssh_port"])
         hv_file = host_vars_dir / f"{hname}.yml"
-        hv_file.write_text(yaml.safe_dump(hv, allow_unicode=True, sort_keys=False), encoding="utf-8")
+        hv_file.write_text(_dump_host_vars(hv), encoding="utf-8")
         os.chmod(hv_file, 0o600)
 
     ini_sections = ["\n".join(host_lines)]
