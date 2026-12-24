@@ -3,6 +3,8 @@ import base64
 import io
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -27,7 +29,7 @@ import db  # noqa: E402
 import runner  # noqa: E402
 import troubleshoot  # noqa: E402
 import app as app_mod  # noqa: E402
-from fastapi import HTTPException  # noqa: E402
+from fastapi import HTTPException, Response  # noqa: E402
 
 
 class TestFirewallConsoleCore(unittest.TestCase):
@@ -88,6 +90,172 @@ class TestFirewallConsoleCore(unittest.TestCase):
         with patch.object(troubleshoot, "SKILL", Path(_TMP_DATA_DIR) / "nonexistent"):
             for resource in ("guides", "bundle"):
                 self.assertEqual(asyncio.run(get(resource, auth=True))[0], 503)
+
+    def test_policy_commands_for_temporary_host_match_enrolled_host(self):
+        user = dict(role="viewer", allowed_envs=["test"])
+        db.set_settings({"fw_default_policy": "drop"})
+        pid = db.upsert_policy({
+            "priority": 5, "action": "deny", "name": "test-block", "direction": "bidirectional",
+            "src_type": "tag", "src_value": "cache", "dst_type": "host", "dst_value": "test-app-01",
+            "proto": "tcp", "ports": ["8000-8080"], "enabled": True,
+        })
+        before = runner.compile_firewall_plan()
+        temp = dict(name="test-cache-01", env_code="test", tags=["cache"], ssh_port=2222, ip="2001:db8::a")
+        with patch.object(runner, "start_task") as start:
+            actual = app_mod.api_policy_commands(app_mod.CommandPreviewReq(**temp), Response(), user)
+            start.assert_not_called()
+        self.assertTrue(actual["temporary"])
+        self.assertEqual(before, runner.compile_firewall_plan())
+        self.assertEqual(len(db.list_hosts()), 3)
+        self.assertEqual(db.list_tasks(), [])
+        content = actual["content"]
+        self.assertIn("tcp dport { 2222 }", content)
+        self.assertIn("table inet fw_managed", content)
+        self.assertIn("flush table inet fw_managed", content)
+        self.assertNotIn("flush ruleset", content)
+        self.assertNotIn("iptables", content)
+        self.assertIn("ip6 saddr 2001:db8::a/128", content)
+        self.assertIn("policy drop", content)
+        self.assertIn("8000-8080", content)
+        self.assertIn(f"p{pid}-test_block-rev", content.split("chain forward {")[1])
+        hid = db.upsert_host(temp)
+        real = app_mod.api_policy_commands(app_mod.CommandPreviewReq(host_id=hid), Response(), user)
+        self.assertFalse(real["temporary"])
+        self.assertEqual(real["content"], content)
+
+    def test_policy_commands_enforce_environment_and_safe_inputs(self):
+        user = dict(role="operator", allowed_envs=["test"])
+        prod = next(h for h in db.list_hosts() if h["env_code"] == "prod")
+        for params, status in [
+            (dict(env_code="prod", ip="192.0.2.10"), 403),
+            (dict(host_id=prod["id"], env_code="test"), 403),
+            (dict(env_code="test", ip="192.0.2.1/24"), 400),
+            (dict(env_code="test", ip="192.0.2.1", name="test-app-01"), 400),
+            (dict(env_code="test", ip="not-an-ip"), 400),
+        ]:
+            with self.subTest(params=params), self.assertRaises(HTTPException) as err:
+                app_mod.api_policy_commands(app_mod.CommandPreviewReq(**params), Response(), user)
+            self.assertEqual(err.exception.status_code, status)
+        db.upsert_zone("mgmt_net", "管理网段", ["::/0"], "")
+        with self.assertRaises(HTTPException) as err:
+            app_mod.api_policy_commands(app_mod.CommandPreviewReq(env_code="test", ip="192.0.2.1"), Response(), user)
+        self.assertEqual(err.exception.status_code, 400)
+
+    @unittest.skipUnless(shutil.which("ansible-playbook"), "requires ansible-core")
+    def test_policy_commands_match_ansible_template_bytes(self):
+        db.upsert_zone("mgmt_net", "管理网段", ["192.0.2.1/32", "2001:db8::/64"], "")
+        db.upsert_policy({
+            "priority": 5, "action": "allow", "name": "web exception", "direction": "oneway",
+            "src_type": "host", "src_value": "prod-web-01", "dst_type": "host", "dst_value": "test-app-01",
+            "proto": "tcp", "ports": [443, "8080-8085"], "enabled": True,
+        })
+        h = next(h for h in db.list_hosts() if h["env_code"] == "test")
+        db.upsert_host({**h, "ssh_port": 2222}, host_id=h["id"])
+        preview = app_mod.api_policy_commands(app_mod.CommandPreviewReq(host_id=h["id"]), Response(),
+                                              {"role": "viewer", "allowed_envs": ["test"]})
+        workdir = runner._build_runtime_dir(target=h["name"])
+        self.addCleanup(shutil.rmtree, workdir, ignore_errors=True)
+        (workdir / "playbooks/preview-test.yml").write_text("""
+- hosts: all
+  gather_facts: false
+  vars:
+    fw_table: fw_managed
+    fw_all_rules: "{{ fw_baseline_rules + fw_host_rules }}"
+  tasks:
+    - ansible.builtin.template:
+        src: ../roles/firewall/templates/fw_managed.nft.j2
+        dest: "{{ playbook_dir }}/rendered.nft"
+""")
+        result = subprocess.run(["ansible-playbook", "playbooks/preview-test.yml", "-e", "ansible_connection=local",
+                                 "-e", f"ansible_remote_tmp={workdir}/tmp"],
+                                cwd=workdir, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout[-1200:])
+        self.assertEqual((workdir / "playbooks/rendered.nft").read_bytes(), preview["content"].encode())
+
+    def test_diagnose_rejects_unscoped_and_invalid_requests(self):
+        op = {"username": "tester", "role": "operator", "allowed_envs": ["test"]}
+        with patch.object(runner.threading, "Thread") as thread:
+            for role, target in [("operator", "all"), ("operator", "env:test"),
+                                 ("operator", "test-app-01,test-app-01"), ("operator", "prod-db-01"),
+                                 ("viewer", "test-app-01"), ("auditor", "test-app-01")]:
+                req = app_mod.RunTaskReq(action="diagnose", target=target)
+                with self.assertRaises(HTTPException):
+                    app_mod.api_run_task(req, {**op, "role": role})
+            for params in [dict(mode="shell"), dict(command="echo"), dict(port=65536), dict(port=True),
+                           dict(minutes=0), dict(src="1.2.3.4/24"), dict(proto="other"),
+                           dict(mode="docker", container="--invalid"), dict(mode="console", dst="192.0.2.1")]:
+                req = app_mod.RunTaskReq(action="diagnose", target="test-app-01", params=params)
+                with self.assertRaises(HTTPException):
+                    app_mod.api_run_task(req, op)
+            with self.assertRaises(HTTPException) as err:
+                app_mod.api_run_task(app_mod.RunTaskReq(action="diagnose", target="test-app-01", endpoint_version=99), op)
+            self.assertEqual(err.exception.status_code, 409)
+            thread.assert_not_called()
+        self.assertEqual(db.list_tasks(), [])
+
+    def test_diagnose_scoped_report_privacy_and_partial_results(self):
+        user = dict(username="tester", role="operator", allowed_envs=["test"])
+        req = app_mod.RunTaskReq(action="diagnose", target="test-app-01",
+                                 params=dict(src="192.0.2.28", proto="udp", port=53, minutes=20))
+        with patch.object(runner.threading, "Thread") as thread:
+            tid = app_mod.api_run_task(req, user)["task_id"]
+        report = dict(schema="fw-diagnose/v1", mode="host", time="2026-12-24T00:00:00+00:00",
+                      partial=False, raw="PRIVATE", checks=[dict(status="unknown", item="规则表",
+                                                               detail="权限不足", next="请核实", raw="PRIVATE")])
+        marker = base64.b64encode(json.dumps(report).encode()).decode()
+        def communicate(timeout):
+            root = Path(proc.call_args.kwargs["cwd"])
+            self.assertIn("test-app-01", (root / "inventory/hosts.ini").read_text())
+            self.assertNotIn("prod-", (root / "inventory/hosts.ini").read_text())
+            self.assertEqual(json.loads((root / "diagnose.json").read_text())["fw_diagnose_args"],
+                             ["host", "--json", "--src", "192.0.2.28", "--proto", "udp", "--port", "53", "--minutes", "20"])
+            self.assertEqual((root / "playbooks/diagnose.py").read_bytes(), troubleshoot.read_asset("scripts/diagnose.py"))
+            return 'PRIVATE\n    "msg": "__FW_DIAG_B64__:' + marker + '"\n', None
+        with patch.object(runner.subprocess, "Popen") as proc:
+            proc.return_value.returncode = 0
+            proc.return_value.communicate.side_effect = communicate
+            runner._execute_task(*thread.call_args.kwargs["args"])
+        task = app_mod.api_get_task(tid, user)
+        self.assertEqual(task["status"], "success")
+        self.assertNotIn("192.0.2.28", str(task))
+        self.assertNotIn("PRIVATE", str(task))
+        self.assertNotIn(marker, str(task))
+        self.assertFalse(Path(proc.call_args.kwargs["cwd"]).exists())
+        reader = {**user, "role": "viewer"}
+        response = app_mod.api_diagnosis_report(tid, reader)
+        self.assertIn("attachment", response.headers["content-disposition"])
+        self.assertNotIn(b"PRIVATE", response.body)
+        self.assertNotIn(b"192.0.2.28", response.body)
+        self.assertEqual(json.loads(response.body)["filters"], {"src_filtered": True, "proto": "udp", "port": 53, "minutes": 20})
+        self.assertTrue(json.loads(response.body)["partial"])
+        unauthorized = {**user, "allowed_envs": ["prod"]}
+        self.assertEqual(app_mod.api_list_tasks(user=unauthorized)["items"], [])
+        for fn in (app_mod.api_get_task, app_mod.api_diagnosis_report, app_mod.api_stop_task):
+            with self.assertRaises(HTTPException):
+                fn(tid, unauthorized)
+        self.assertIsNone(db.get_host(next(h["id"] for h in db.list_hosts() if h["name"] == req.target))["applied_at"])
+
+    def test_diagnose_unreachable_invalid_or_replaced_has_no_report(self):
+        user = dict(username="tester", role="operator", allowed_envs=["test"])
+        req = app_mod.RunTaskReq(action="diagnose", target="test-app-01", params={"mode": "docker"})
+        for code, text, reason in [(4, "UNREACHABLE! PRIVATE", "SSH"), (0, "PRIVATE", "有效")]:
+            with patch.object(runner.threading, "Thread") as thread:
+                tid = app_mod.api_run_task(req, user)["task_id"]
+            with patch.object(runner.subprocess, "Popen") as proc:
+                proc.return_value.returncode = code
+                proc.return_value.communicate.return_value = (text, None)
+                runner._execute_task(*thread.call_args.kwargs["args"])
+            task = db.get_task(tid)
+            self.assertIn(reason, task["summary"])
+            self.assertNotIn("PRIVATE", str(task))
+            self.assertEqual(task["status"], "failed")
+            self.assertIsNone(db.diagnosis_json(tid))
+        host = next(h for h in db.list_hosts() if h["name"] == req.target)
+        with patch.object(runner.threading, "Thread"):
+            tid = app_mod.api_run_task(req, user)["task_id"]
+        db.upsert_host({**host, "ip": "192.0.2.99"}, host_id=host["id"])
+        self.assertFalse(db.finish_diagnosis(tid, db.host_endpoint(host), {"checks": []}))
+        self.assertIsNone(db.diagnosis_json(tid))
 
     def test_trace_packet_port_range_and_env_cidr_and_blocklist(self):
         db.set_settings({"fw_default_policy": "drop"})

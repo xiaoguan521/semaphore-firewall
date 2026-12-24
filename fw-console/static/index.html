@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>防火墙集中管理控制台</title>
   <link rel="stylesheet" href="/static/style.css?v=20261223i" />
-  <link rel="stylesheet" href="/static/troubleshoot.css?v=20261224a" />
+  <link rel="stylesheet" href="/static/troubleshoot.css?v=20261224b" />
 </head>
 <body>
   <!-- 登录页 -->
@@ -155,7 +155,7 @@
         <div class="page-header">
           <div>
             <h2>故障排查</h2>
-            <p class="page-desc">按现象查步骤，核对主机记录和现场证据。排查页不会下发或重启服务。</p>
+            <p class="page-desc">选择一台主机在线采集，或复制命令到现场执行。诊断不会改动规则或重启服务。</p>
           </div>
           <div class="header-actions">
             <button id="diag-emergency" class="btn btn-default">下发后 SSH 失联</button>
@@ -174,20 +174,65 @@
               <p class="diag-hint">选择脚本生成的 JSON 文件。仅在当前浏览器中读取，不会上传。</p>
               <input id="diag-file" type="file" accept=".json,application/json" hidden />
               <button id="diag-read" class="btn btn-default">选择报告</button>
-              <button id="diag-clear" class="btn btn-default hidden">清除</button>
-              <button id="diag-how" class="link-btn">查看采集命令</button>
+              <button id="diag-how" class="link-btn">查看诊断脚本用法</button>
             </div>
           </div>
           <div>
-            <div id="diag-report" class="card hidden" aria-live="polite"></div>
             <div id="diag-context" class="card">
               <div class="diag-host-row">
                 <label for="diag-host" class="diag-heading">目标主机</label>
                 <select id="diag-host"></select>
+                <button id="diag-policy" class="btn btn-default btn-sm">预览下发命令</button>
                 <button id="diag-preview" class="btn btn-default btn-sm" disabled>生效规则与差异</button>
                 <button id="diag-log" class="btn btn-default btn-sm hidden"></button>
               </div>
               <div id="diag-status" class="diag-hint" aria-live="polite"></div>
+              <form id="diag-collect" autocomplete="off">
+                <div class="diag-host-row">
+                  <label for="diag-mode" class="diag-heading">诊断类型</label>
+                  <select id="diag-mode">
+                    <option value="host">防火墙与端口</option>
+                    <option value="docker">Docker 宿主机</option>
+                    <option value="console">控制台管理机</option>
+                  </select>
+                  <button id="diag-run" class="btn btn-primary write-action" type="submit" disabled>一键诊断</button>
+                  <button id="diag-manual" class="btn btn-default" type="button">手动采集</button>
+                </div>
+                <div class="diag-filters" id="diag-host-fields">
+                  <datalist id="diag-ips"></datalist>
+                  <label>源 IP<input id="diag-source" type="text" list="diag-ips" placeholder="不限" maxlength="45" /></label>
+                  <label>目标 IP<input id="diag-destination" type="text" list="diag-ips" placeholder="不限" maxlength="45" /></label>
+                  <label>协议<select id="diag-protocol"><option value="">不限</option><option value="tcp">TCP</option><option value="udp">UDP</option></select></label>
+                  <label>目标端口<input id="diag-filter-port" type="number" min="1" max="65535" placeholder="不限" /></label>
+                  <label>最近几分钟<input id="diag-minutes" type="number" min="1" max="1440" value="15" /></label>
+                </div>
+                <div class="diag-filters hidden" id="diag-container-fields">
+                  <label>容器名或 ID<input id="diag-container" type="text" maxlength="128" placeholder="可选" /></label>
+                  <label id="diag-console-field">本机健康接口端口<input id="diag-console-port" type="number" min="1" max="65535" placeholder="3001" /></label>
+                </div>
+                <p class="diag-hint" id="diag-mode-help"></p>
+                <p class="diag-hint" id="diag-access"></p>
+                <div id="diag-progress" role="status" class="hidden"></div>
+              </form>
+              <details id="diag-instructions">
+                <summary>手动采集诊断报告</summary>
+                <p>未录入或 SSH 不通时，在对应 Linux 主机的本地或带外终端操作。下载离线工具包，解压并进入 fw-troubleshoot 目录。需要 Bash 和 Python 3.6+。</p>
+                <div class="diag-command">
+                  <code id="diag-command"></code>
+                  <button type="button" class="btn btn-default btn-sm" id="diag-copy">复制命令</button>
+                </div>
+                <p>将生成的 JSON 带回本页选择报告，或检查脱敏后交给大模型。退出码 1 表示部分项目无法核实，仍可查看报告。退出码 2 请检查参数和环境。</p>
+              </details>
+            </div>
+            <div id="diag-report" class="card hidden" aria-live="polite">
+              <div class="diag-report-actions">
+                <a class="btn btn-primary btn-sm hidden" id="diag-download" download>下载 JSON 报告</a>
+                <button id="diag-clear" class="btn btn-default btn-sm">清除</button>
+              </div>
+              <div id="diag-result"></div>
+            </div>
+            <details id="diag-simulation" class="card">
+              <summary>对照草稿 · 仿真入站</summary>
               <form id="diag-trace">
                 <div class="diag-flow">
                   <label>发起主机<select id="diag-src" required></select></label>
@@ -199,17 +244,6 @@
                 <p class="diag-hint">仿真仅计算草稿与封禁记录，不发包。外部来源可用<button class="link-btn" type="button" onclick="navigateToPage('topo')">连通拓扑图</button>，转发流量还需检查实际路径。</p>
                 <div id="diag-verdict" class="hidden" aria-live="polite"></div>
               </form>
-            </div>
-            <details class="card" id="diag-instructions">
-              <summary>如何在现场采集报告？</summary>
-              <p>解压后进入 fw-troubleshoot 目录，保留 scripts 整个目录。在相应 Linux 宿主机使用 Bash 和 Python 3.6+。先用普通权限，无法核实的项目请有权限的人员补查。</p>
-              <p>目标宿主机，替换为该机实际看到的地址、协议和端口</p>
-              <code>bash scripts/diagnose-host.sh --src 192.0.2.1 --dst 198.51.100.2 --proto tcp --port 443 --minutes 15 --json &gt; host.json</code>
-              <p>控制台管理机，默认检查本机 3001 端口</p>
-              <code>bash scripts/diagnose-console.sh --json &gt; console.json</code>
-              <p>Docker 宿主机，可用 --container 指定本机容器名</p>
-              <code>bash scripts/diagnose-docker.sh --json &gt; docker.json</code>
-              <p>退出码 1 表示部分项目无法核实，报告仍可读取。退出码 2 时先检查参数和运行环境。请勿分享凭据、原始日志或 .env。</p>
             </details>
             <article class="card" id="diag-guide" aria-live="polite"></article>
           </div>
@@ -368,6 +402,7 @@
             <p class="page-desc">清晰追踪每条策略下发覆盖的服务器状态，支持一键同步待下发主机、显式 DENY/ALLOW、冲突检测与命中计数</p>
           </div>
           <div class="header-actions">
+            <button class="btn btn-default" onclick="policyCommands.open()">预览下发命令</button>
             <button class="btn btn-default" onclick="analyzeAndShow()">🧪 冲突与冗余检测</button>
             <button class="btn btn-default write-action" onclick="runTask('audit', allHostsTarget())">📈 采集命中计数</button>
             <button class="btn btn-default write-action" onclick="runTask('check', allHostsTarget())">📋 预览 Diff</button>
@@ -734,6 +769,7 @@
       <div id="preview-removed-wrap" class="alert alert-warn hidden" style="margin-top:12px;"></div>
       <div class="modal-footer">
         <button type="button" class="btn btn-default" onclick="closeModal('preview-modal')">关闭</button>
+        <button type="button" class="btn btn-default" id="preview-commands">预览下发命令</button>
         <button type="button" class="btn btn-danger hidden write-action" id="preview-apply-btn">🚀 立即下发此主机</button>
       </div>
     </div>
@@ -1006,8 +1042,58 @@
     </div>
   </div>
 
+  <div id="commands-modal" class="modal hidden" role="dialog" aria-labelledby="commands-title" aria-modal="true">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3 id="commands-title">访问策略 · 预览下发命令</h3>
+        <button class="close-btn" aria-label="关闭" onclick="policyCommands.close()">×</button>
+      </div>
+      <p class="page-desc">按当前草稿生成单台主机的完整 nftables 文件。无需 SSH，不会录入主机或执行下发。</p>
+      <form id="commands-form" autocomplete="off">
+        <div class="diag-host-row">
+          <label for="commands-host" class="diag-heading">目标主机</label>
+          <select id="commands-host"></select>
+          <button class="btn btn-primary" type="submit">生成预览</button>
+        </div>
+        <fieldset id="commands-temp" class="diag-filters">
+          <label>环境<select id="commands-env" required></select></label>
+          <label>主机 IP<input type="text" id="commands-ip" placeholder="IPv4 或 IPv6" required maxlength="45" /></label>
+          <label>SSH 端口<input type="number" id="commands-port" value="22" min="1" max="65535" required /></label>
+          <label>主机名<input type="text" id="commands-name" placeholder="可选，匹配主机策略" maxlength="64" /></label>
+          <label>标签<input type="text" id="commands-tags" placeholder="可选，如 web,api" maxlength="1024" /></label>
+        </fieldset>
+        <p class="diag-hint" id="commands-note">临时主机按填写的环境、IP、主机名和标签匹配策略。只生成这一台的配置，其他主机的规则不会更新。</p>
+      </form>
+      <p id="commands-message" role="status" class="hidden"></p>
+      <div id="commands-result" class="hidden">
+        <div id="commands-summary" class="alert alert-info"></div>
+        <div id="commands-policies" class="diag-hint"></div>
+        <div class="diag-host-row">
+          <strong>fw_managed.nft</strong>
+          <button id="commands-copy" class="btn btn-default btn-sm">复制完整配置</button>
+          <button id="commands-save" class="btn btn-primary btn-sm">下载 .nft 文件</button>
+        </div>
+        <pre id="commands-code" tabindex="0"></pre>
+        <p class="diag-hint">标准下发将文件写入 /etc/nftables.d/fw_managed.nft。下方命令使用下载后的本地文件，需在对应主机的文件所在目录执行。</p>
+        <div class="diag-command">
+          <code id="commands-check">nft -c -f ./fw_managed.nft</code>
+          <button id="commands-copy-check" class="btn btn-default btn-sm">复制校验命令</button>
+        </div>
+        <details>
+          <summary>查看实际加载命令与影响范围</summary>
+          <p class="alert alert-warn">加载会刷新 inet fw_managed，可能中断 SSH 和业务连接。原 iptables 规则仍会参与过滤。手动加载缺少控制台的备份、自动回滚、开机持久化与下发记录。请遵守现场审批要求，先确认主机、管理来源、备份和带外恢复通道，并完成语法校验。</p>
+          <div class="diag-command">
+            <code id="commands-apply">nft -f ./fw_managed.nft</code>
+            <button id="commands-copy-apply" class="btn btn-default btn-sm">复制加载命令</button>
+          </div>
+        </details>
+      </div>
+    </div>
+  </div>
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=20261224d"></script>
-  <script src="/static/troubleshoot.js?v=20261224a"></script>
+  <script src="/static/app.js?v=20261224e"></script>
+  <script src="/static/policy-commands.js?v=20261224a"></script>
+  <script src="/static/diagnosis.js?v=20261224a"></script>
+  <script src="/static/troubleshoot.js?v=20261224b"></script>
 </body>
 </html>
