@@ -127,6 +127,7 @@ function escJs(str) {
 
 function showLogin() {
   state.user = null;
+  if (typeof troubleshooter !== 'undefined') troubleshooter.reset();
   document.body.classList.add('role-readonly', 'role-nonadmin');
   document.querySelectorAll('.modal').forEach((el) => el.classList.add('hidden'));
   closeLogDrawer();
@@ -221,11 +222,15 @@ async function loadAll() {
   renderBlockPage();
   renderTasksPage();
   renderAuditPage();
+  if (typeof troubleshooter !== 'undefined' && !document.getElementById('page-troubleshoot').classList.contains('hidden')) {
+    troubleshooter.refresh();
+  }
 }
 
 function navigateToPage(page) {
   document.querySelectorAll('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.page === page));
   document.querySelectorAll('.page').forEach((p) => p.classList.toggle('hidden', p.id !== `page-${page}`));
+  if (page === 'troubleshoot') troubleshooter.refresh();
 }
 
 function jumpToPendingHosts() {
@@ -563,6 +568,7 @@ function renderHosts() {
         <td>
           <div class="ops-cell">
             <button class="btn btn-default btn-xs" onclick="openHostPreview('${escJs(h.name)}')">生效规则</button>
+            <button class="btn btn-default btn-xs" onclick="troubleshooter.openHost('${escJs(h.name)}')">排查</button>
             <button class="btn btn-default btn-xs write-action" onclick="runTask('discover', '${escJs(h.name)}')">摸底</button>
             <button class="btn btn-default btn-xs write-action" onclick="runTask('check', '${escJs(h.name)}')">检查</button>
             <button class="btn btn-danger btn-xs write-action" onclick="confirmApply('${escJs(h.name)}')">下发</button>
@@ -578,7 +584,7 @@ function renderHosts() {
 }
 
 function openHostPreview(hostName) {
-  document.getElementById('preview-title').textContent = `主机「${hostName}」最终生效入站规则`;
+  document.getElementById('preview-title').textContent = `主机「${hostName}」入站规则预览（当前草稿）`;
   const rules = state.hostPreview[hostName] || [];
   const hsync = state.hostSync[hostName] || {};
   const ruleStatuses = hsync.rule_statuses || {};
@@ -620,7 +626,7 @@ function openHostPreview(hostName) {
     }
     return `
       <tr>
-        <td><strong>${esc(r.desc || r.name)}</strong><div class="muted">${esc(r.name)}</div></td>
+        <td><strong>${esc(r.desc || r.name)}</strong><div class="muted">${r.policy_id != null ? 'ID ' + Number(r.policy_id) + ' · ' : ''}${esc(r.name)}</div></td>
         <td><span class="badge badge-${esc(rSt)}">${RULE_SYNC_LABELS[rSt] || esc(rSt)}</span></td>
         <td><span class="badge badge-${act}">${act.toUpperCase()}</span></td>
         <td><code>${esc(portTxt)}</code></td>
@@ -915,7 +921,7 @@ function renderPolicies() {
         </td>
         <td><input type="checkbox" ${p.enabled ? 'checked' : ''} ${canWrite() ? '' : 'disabled'} onchange="togglePolicy(${p.id}, this.checked)" /></td>
         <td><span class="badge badge-${act}">${act === 'deny' ? 'DENY' : 'ALLOW'}</span></td>
-        <td><strong>${esc(p.name)}</strong>${p.description ? `<div class="muted">${esc(p.description)}</div>` : ''}</td>
+        <td><strong>${esc(p.name)}</strong><div class="muted">ID ${Number(p.id)}${p.description ? ' · ' + esc(p.description) : ''}</div></td>
         <td><div class="flow-pill">${fmtObj(p.src_type, p.src_value)} ${arrow} ${fmtObj(p.dst_type, p.dst_value)} ${sameTag}</div></td>
         <td><code>${esc(ports)}</code></td>
         <td>${renderPolicyDeployCell(p)}</td>
@@ -990,7 +996,7 @@ function openPolicyDeployModal(policyId) {
   const pendingHosts = ds.pending_hosts || [];
   const allTargets = ds.all_target_hosts || [];
 
-  document.getElementById('pdeploy-title').textContent = `策略「${p.name}」下发覆盖详情`;
+  document.getElementById('pdeploy-title').textContent = `策略 ID ${p.id}「${p.name}」下发覆盖详情`;
   const sumEl = document.getElementById('pdeploy-summary');
   if (!p.enabled) {
     sumEl.className = `alert ${ds.stale_count ? 'alert-warn' : 'alert-info'}`;
@@ -1569,6 +1575,12 @@ async function deleteUser(id, name) {
 }
 
 // --- Packet Tracer (连通性预检) ---
+function traceDecision(verdict) {
+  if (verdict === 'ALLOW') return 'ALLOW';
+  if (verdict === 'DENY' || verdict === 'DEFAULT_DROP') return 'DENY';
+  return 'UNKNOWN';
+}
+
 async function runPacketTrace() {
   const src = document.getElementById('trace-src').value.trim();
   const dst = document.getElementById('trace-dst').value.trim();
@@ -1577,13 +1589,14 @@ async function runPacketTrace() {
   if (!src || !dst) return toast('请输入源和目标主机/IP');
   const res = await api('/api/trace', { method: 'POST', body: JSON.stringify({ src_ip: src, dst_ip: dst, proto, port }) });
   const box = document.getElementById('trace-result');
-  const isAllow = res.verdict === 'ALLOW';
-  box.className = `alert ${isAllow ? 'alert-ok' : 'alert-danger'}`;
-  box.innerHTML = `<strong>${isAllow ? '✅ 允许放行 (ALLOW)' : '⛔ 阻断拒绝 (' + esc(res.verdict) + ')'}</strong>：${esc(res.reason)}
+  const decision = traceDecision(res.verdict);
+  const isAllow = decision === 'ALLOW', isDeny = decision === 'DENY';
+  box.className = `alert ${isAllow ? 'alert-ok' : isDeny ? 'alert-danger' : 'alert-warn'}`;
+  box.innerHTML = `<strong>草稿仿真 · ${isAllow ? '允许' : isDeny ? '阻断' : '无法判断'} (${esc(res.verdict)})</strong> · ${esc(res.reason)}
     <div class="muted" style="margin-top:4px;">${(res.steps || []).map((s) => `[${esc(s.stage)}] ${esc(s.detail)}`).join(' → ')}</div>`;
   box.classList.remove('hidden');
 
-  state.traceOverlay = { src: res.src_host, dst: res.dst_host, verdict: res.verdict, reason: res.reason, label: `${proto.toUpperCase()}:${port}` };
+  state.traceOverlay = decision === 'UNKNOWN' ? null : { src: res.src_host, dst: res.dst_host, verdict: res.verdict, reason: res.reason, label: `${proto.toUpperCase()}:${port}` };
   state.selectedTopoNode = null;
   state.selectedTopoEdge = null;
   renderTopology();
@@ -1965,7 +1978,7 @@ async function runTask(action, target = allHostsTarget(), params = {}) {
   try { const { task_id } = await api('/api/tasks/run', { method: 'POST', body: JSON.stringify({ action, target, params }) }); openLogDrawer(task_id); await loadAll(); } catch (e) { toast(e.message); }
 }
 async function stopTask(taskId) {
-  if (!confirm(`确定强制停止任务 #${taskId} 吗？\n\n已启动回滚计时器且尚未完成验证的节点，会在计时器到期后自动恢复旧规则。`)) return;
+  if (!confirm(`确定强制停止任务 #${taskId} 吗？\n\n这会中断整个任务，不会撤销已经加载的规则。请逐台核实计时器状态、回滚结果和新 SSH 连接。`)) return;
   try {
     await api(`/api/tasks/${taskId}/stop`, { method: 'POST' });
     toast(`已发送停止指令：任务 #${taskId}`);
@@ -2005,10 +2018,7 @@ document.getElementById('login-form').addEventListener('submit', async (e) => {
 });
 document.getElementById('logout-btn').addEventListener('click', async () => { await api('/api/auth/logout', { method: 'POST' }); showLogin(); });
 document.querySelectorAll('.nav-item').forEach((btn) => {
-  btn.addEventListener('click', () => {
-    document.querySelectorAll('.nav-item').forEach((b) => b.classList.remove('active')); btn.classList.add('active');
-    document.querySelectorAll('.page').forEach((p) => p.classList.toggle('hidden', p.id !== `page-${btn.dataset.page}`));
-  });
+  btn.addEventListener('click', () => navigateToPage(btn.dataset.page));
 });
 document.getElementById('host-form').addEventListener('submit', async (e) => {
   e.preventDefault(); const id = document.getElementById('host-id').value; const authType = document.getElementById('host-auth-type').value;

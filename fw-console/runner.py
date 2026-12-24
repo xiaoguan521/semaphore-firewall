@@ -298,7 +298,8 @@ def _extract_audit_data(output: str):
         for cm in re.finditer(r'counter\s+packets\s+(\d+)\s+bytes\s+\d+\s+(?:accept|drop)\s+comment\s+"p(\d+)-', table_lines):
             pkts, pid = int(cm.group(1)), int(cm.group(2))
             host_hits[pid] = host_hits.get(pid, 0) + pkts
-        hits_by_host[hname] = host_hits
+        if table_rc == 0:
+            hits_by_host[hname] = host_hits
 
         # 2. Parse DROP kernel logs (with SHA256 fingerprint for deduplication)
         for line in data.get("drop_logs", []):
@@ -322,24 +323,26 @@ def _extract_audit_data(output: str):
         expected_sha = (host_map.get(hname) or {}).get("applied_cfg_sha", "")
         actual_sha = (data.get("cfg_sha") or "").strip()
         active_other = [s for i, s in enumerate(("firewalld", "ufw")) if i < len(fw_svcs) and fw_svcs[i].strip() == "active"]
+        chains = set(re.findall(r"(?m)^[ \t]*chain\s+(\w+)\s*\{", table_lines))
+        missing = [name for name in ("input", "forward") if name not in chains]
         if active_other:
             detail = f"检测到 {'/'.join(active_other)} 正在运行，可能与 fw_managed 产生双重拦截冲突"
             db.update_host_health(hname, "drift", detail)
             drift_alerts.append(f"{hname}: {detail}")
         elif table_rc != 0:
             if expected_sha:
-                detail = "inet fw_managed 表已被外部删除或清空（与上次下发不一致）"
+                detail = "无法读取已下发的 inet fw_managed 表，请核对 nft、权限及表是否被外部删除"
                 db.update_host_health(hname, "drift", detail)
                 drift_alerts.append(f"{hname}: {detail}")
             else:
-                db.update_host_health(hname, "unknown", "尚未下发 inet fw_managed 表")
-        elif "chain input" not in table_lines:
-            detail = "fw_managed 表缺少 input 链，规则可能被手工清空或损坏"
+                db.update_host_health(hname, "unknown", "未读到 inet fw_managed 表，请核对下发记录、nft 及权限")
+        elif missing:
+            detail = f"fw_managed 表缺少 {'、'.join(missing)} 链，规则可能被手工清空或损坏"
             db.update_host_health(hname, "drift", detail)
             drift_alerts.append(f"{hname}: {detail}")
         elif expected_sha and actual_sha != expected_sha:
             if not actual_sha:
-                detail = "持久化配置文件 /etc/nftables.d/fw_managed.nft 已丢失，重启后规则将失效"
+                detail = "未取得 /etc/nftables.d/fw_managed.nft 的哈希，请核对文件是否存在、权限及 sha256sum"
             else:
                 detail = f"配置文件哈希与上次下发不一致（期望 {expected_sha[:8]} / 实际 {actual_sha[:8]}），可能被手工修改"
             db.update_host_health(hname, "drift", detail)

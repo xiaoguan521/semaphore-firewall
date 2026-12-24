@@ -1,0 +1,30 @@
+table inet fw_managed {
+    set blocklist4 {
+        type ipv4_addr
+        flags timeout
+        elements = { 192.0.2.10 timeout 1h expires 45m }
+    }
+    set blocklist6 {
+        type ipv6_addr
+        flags timeout
+        elements = { 2001:db8::2 timeout 2h expires 1h45m,
+                     2001:db8::1 timeout 2h expires 1h34m }
+    }
+    chain input {
+        type filter hook input priority filter; policy drop;
+        ct state established,related accept
+        ip saddr @blocklist4 drop
+        ip6 saddr @blocklist6 drop
+        ip saddr 192.0.2.1 tcp dport 22 counter packets 3 bytes 180 accept comment "ssh-from-mgmt"
+        ip saddr 192.0.2.10 tcp dport 443 counter packets 3 bytes 180 drop comment "p10-web"
+        ip saddr 192.0.2.0/24 tcp dport { 443, 445-450 } counter packets 6 bytes 360 accept comment "p1-private_name-rev"
+        ip6 saddr 2001:db8::/64 tcp dport 443 counter packets 2 bytes 120 drop comment "p3-other"
+        meta l4proto udp counter packets 10 bytes 600 drop comment "p7-udp"
+        counter packets 9 bytes 540 drop comment "p5-all"
+    }
+    chain forward {
+        type filter hook forward priority filter; policy accept;
+        ip saddr @blocklist4 drop
+        ip saddr 192.0.2.1 tcp dport 80 counter packets 7 bytes 420 drop comment "p20-mapped"
+    }
+}

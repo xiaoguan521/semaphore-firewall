@@ -1,0 +1,7 @@
+kernel: fw_managed drop: IN=eth0 SRC=192.0.2.1 DST=198.51.100.2 PROTO=TCP SPT=12345 DPT=443 PRIVATE-FIELD
+kernel: fw_managed drop: SRC=192.0.2.10 DST=198.51.100.2 PROTO=TCP DPT=443
+kernel: fw_managed drop: SRC=192.0.2.1 DST=198.51.100.20 PROTO=TCP DPT=443
+kernel: fw_managed drop: SRC=192.0.2.1 DST=198.51.100.2 PROTO=UDP DPT=443
+kernel: fw_managed drop: SRC=192.0.2.1 DST=198.51.100.2 PROTO=TCP SPT=443 DPT=4430
+kernel: fw_managed drop: SRC=2001:0db8:0:0:0:0:0:1 DST=2001:db8::a PROTO=TCP DPT=443
+kernel: unrelated drop: SRC=192.0.2.1 DST=198.51.100.2 PROTO=TCP DPT=443

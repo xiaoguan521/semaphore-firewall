@@ -30,6 +30,13 @@ echo ">>> 复制编排文件与文档 ..."
 cp compose.fw-console.yaml "$STAGE_DIR/"
 cp .env.example "$STAGE_DIR/"
 cp README-内网部署.md "$STAGE_DIR/"
+cp README-使用手册.md "$STAGE_DIR/"
+if command -v python3 >/dev/null 2>&1; then
+  python3 -B fw-console/troubleshoot.py
+  cp "$OUT_DIR/fw-troubleshoot.zip" "$STAGE_DIR/"
+else
+  echo "未检测到 Python 3，可在部署后从控制台「故障排查」下载离线工具包。"
+fi
 if [[ -f servers-3envs-45hosts.csv ]]; then
   cp servers-3envs-45hosts.csv "$STAGE_DIR/"
 fi

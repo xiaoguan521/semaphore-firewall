@@ -6,6 +6,7 @@ on:
     tags: ["v*"]
     paths:
       - "fw-console/**"
+      - ".agents/skills/fw-troubleshoot/**"
       - "ansible-firewall/**"
       - "compose.fw-console.yaml"
       - ".github/workflows/docker-ghcr.yml"

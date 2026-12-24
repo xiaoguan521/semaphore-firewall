@@ -43,6 +43,8 @@ jobs:
         run: |
           python3 -m pip install --break-system-packages -r fw-console/requirements.txt
           python3 -m unittest fw-console/tests/test_core.py -v
+          for script in .agents/skills/fw-troubleshoot/scripts/*.sh; do bash -n "$script"; done
+          python3 -m unittest discover -s .agents/skills/fw-troubleshoot/tests -v
           node --test fw-console/tests/test_*.js
 
       - name: Run check.yml on localhost across role combinations (with real nft -c -f)
@@ -176,6 +178,19 @@ jobs:
           sudo nft list set inet fw_managed blocklist4 | grep -q "198.51.100.10"
           sudo nft list set inet fw_managed blocklist6 | grep -q "2001:db8::10"
           echo "OK: IPv4/IPv6 临时封禁集合生效"
+
+          # Verify the offline reader against the actual nft output on this runner.
+          report="$RUNNER_TEMP/fw-report.json"
+          sudo bash ../.agents/skills/fw-troubleshoot/scripts/diagnose-host.sh \
+            --src 198.51.100.10 --proto tcp --port 18080 --json > "$report" || test "$?" -eq 1
+          python3 - "$report" <<'PY'
+          import json, sys
+          with open(sys.argv[1]) as f:
+              rows = {r["item"]: r for r in json.load(f)["checks"]}
+          assert rows["临时封禁"]["status"] == "warn"
+          assert rows["input"]["status"] == "ok"
+          assert rows["forward"]["detail"] == "policy accept"
+          PY
 
           # 3. 原表不变时跳过加载，强制重载也保留命名集合中的临时封禁。
           for mode in skipped reloaded; do

@@ -1,0 +1,4 @@
+interface:
+  display_name: "防火墙故障排查"
+  short_description: "按现象检查控制台、下发状态、SSH 和容器网络，解读离线诊断报告"
+  default_prompt: "请使用 $fw-troubleshoot 排查我的防火墙问题，先做只读检查，给出依据、下一步和验证办法。"

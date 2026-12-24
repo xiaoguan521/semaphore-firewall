@@ -119,6 +119,15 @@ curl -sS http://127.0.0.1:3001/api/ping && echo ""
    - 控制台访问方式（已配反代则提供 HTTPS 域名；未配反代则提供 SSH 隧道命令 `ssh -L 3001:127.0.0.1:3001 root@<内网管理机IP>`，访问 `http://127.0.0.1:3001`）；
    - 管理员账号与初始密码（位于 `/opt/fw-console/.env` 的 `SEMAPHORE_ADMIN_PASSWORD`）；
    - [README-使用手册.md](./README-使用手册.md)（交付人员按此完成地址簿、主机录入、探测、策略编写与分批下发）。
+4. 从 **故障排查 → 下载离线工具包** 保存 `fw-troubleshoot.zip`，与凭据、数据库分开交付。解压后保留整个目录。即使控制台离线，仍可查看 `SKILL.md`、`references` 和运行只读脚本。
+
+### 控制台无法登录时取得工具包
+
+已有新版容器的管理机可用 `docker cp fw-console:/app/.agents/skills/fw-troubleshoot ./` 取出文件，容器名以实际部署为准。在空目录操作，避免覆盖已有文件。管理端具备源码时也可在仓库根目录运行 `python3 fw-console/troubleshoot.py`，生成 `dist/fw-troubleshoot.zip`。用 `fw-console/export-offline.sh` 导出且打包机装有 Python 3 时，离线交付包会附带该 ZIP。
+
+在实际管理机进入解压出的 `fw-troubleshoot` 目录，运行 `bash scripts/diagnose-console.sh`。它检查本机容器状态和回环地址的健康接口，默认端口 3001，可用 `--port` 指定。脚本依赖 Bash 和 Python 3.6+ 标准库。没有 Python 时，可直接按 `references/console.md` 核对部署文件、容器和日志。请勿把原始日志或密钥发给他人。
+
+迁移后若主机凭据无法解密，请密钥保管人核对原数据卷和原密钥。恢复环境变量后，单纯 [重启 Compose 服务](https://docs.docker.com/reference/cli/docker/compose/restart/) 不会更新容器环境。先备份，经授权后按原部署文件重新创建对应服务并保留原数据卷。
 
 ---
 

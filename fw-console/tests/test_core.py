@@ -1,10 +1,13 @@
+import asyncio
 import base64
+import io
 import json
 import os
 import sys
 import tempfile
 import time
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -22,6 +25,7 @@ if FW_CONSOLE_DIR not in sys.path:
 
 import db  # noqa: E402
 import runner  # noqa: E402
+import troubleshoot  # noqa: E402
 import app as app_mod  # noqa: E402
 from fastapi import HTTPException  # noqa: E402
 
@@ -42,6 +46,48 @@ class TestFirewallConsoleCore(unittest.TestCase):
         db.upsert_host({"name": "prod-web-01", "ip": "10.10.1.11", "ssh_port": 22, "env_code": "prod", "tags": ["web"], "secret": "p1"})
         db.upsert_host({"name": "prod-db-01", "ip": "10.10.1.21", "ssh_port": 22, "env_code": "prod", "tags": ["db"], "secret": "p2"})
         db.upsert_host({"name": "test-app-01", "ip": "10.30.1.11", "ssh_port": 22, "env_code": "test", "tags": ["web"], "secret": "p3"})
+
+    def test_troubleshoot_requires_login_and_only_packages_public_assets(self):
+        db.create_user("reader", "Reader", "test-only", "viewer", ["test"])
+        token = app_mod._sign_token("reader", "viewer")
+
+        async def get(resource, auth=False):
+            events = []
+
+            async def send(message):
+                events.append(message)
+
+            async def receive():
+                return {"type": "http.request", "body": b""}
+
+            await app_mod.app({
+                "type": "http", "method": "GET", "path": "/api/troubleshoot/" + resource,
+                "query_string": b"", "headers": [(b"cookie", ("fw_session=" + token).encode())] if auth else [],
+            }, receive, send)
+            return events[0]["status"], events[-1]["body"]
+
+        for resource in ("guides", "bundle"):
+            self.assertEqual(asyncio.run(get(resource))[0], 401)
+        status, content = asyncio.run(get("guides", auth=True))
+        self.assertEqual(status, 200)
+        items = json.loads(content)["items"]
+        self.assertEqual([item["id"] for item in items], list(troubleshoot.GUIDES))
+        self.assertEqual(len(items), 8)
+        status, content = asyncio.run(get("bundle", auth=True))
+        self.assertEqual(status, 200)
+        self.assertEqual(content, troubleshoot.bundle())
+        with zipfile.ZipFile(io.BytesIO(content)) as archive:
+            self.assertIsNone(archive.testzip())
+            self.assertEqual(len(archive.namelist()), 14)
+            for name in archive.namelist():
+                self.assertTrue(name.startswith("fw-troubleshoot/"))
+                self.assertNotRegex(name, r"tests|\.env|\.db|__pycache__|\.\.")
+                self.assertEqual(archive.read(name), (troubleshoot.SKILL / name.split("/", 1)[1]).read_bytes())
+                if name.endswith(".sh"):
+                    self.assertTrue((archive.getinfo(name).external_attr >> 16) & 0o100)
+        with patch.object(troubleshoot, "SKILL", Path(_TMP_DATA_DIR) / "nonexistent"):
+            for resource in ("guides", "bundle"):
+                self.assertEqual(asyncio.run(get(resource, auth=True))[0], 503)
 
     def test_trace_packet_port_range_and_env_cidr_and_blocklist(self):
         db.set_settings({"fw_default_policy": "drop"})
@@ -104,6 +150,8 @@ class TestFirewallConsoleCore(unittest.TestCase):
                     "  chain input {",
                     f'    tcp dport {{ 3306 }} counter packets {packets} bytes 1000 accept comment "p{pid}-web_to_db"',
                     "  }",
+                    "  chain forward {",
+                    "  }",
                     "}",
                 ],
                 "fw_services": ["inactive", "inactive"],
@@ -127,6 +175,10 @@ class TestFirewallConsoleCore(unittest.TestCase):
         # Re-audit host 1 with updated counter 12 -> total should be 12 + 5 = 17
         out3 = make_b64_audit("prod-db-01", 12)
         runner._extract_audit_data(out3)
+        self.assertEqual(db.get_policy(pid)["hit_count"], 17)
+        # Failed reads provide no new counter evidence.
+        missing = {"host": "prod-db-01", "table_rc": 1, "table_lines": []}
+        runner._extract_audit_data("__FW_AUDIT_B64__:" + base64.b64encode(json.dumps(missing).encode()).decode())
         self.assertEqual(db.get_policy(pid)["hit_count"], 17)
 
     def test_snapshot_diff_and_restore_includes_zones_envs_and_default_policy(self):
@@ -801,8 +853,8 @@ class TestFirewallConsoleCore(unittest.TestCase):
         sha = "f" * 64
         runner._extract_applied_sha(f"__FW_APPLIED__:{host}:{sha}", runner.compile_firewall_plan(), 32)
 
-        def audit(table_rc):
-            data = dict(host=host, cfg_sha=sha, table_rc=table_rc, table_lines=["chain input {"])
+        def audit(table_rc, forward="chain forward {"):
+            data = dict(host=host, cfg_sha=sha, table_rc=table_rc, table_lines=["chain input {", forward])
             runner._extract_audit_data("__FW_AUDIT_B64__:" + base64.b64encode(json.dumps(data).encode()).decode())
 
         audit(1)
@@ -817,7 +869,12 @@ class TestFirewallConsoleCore(unittest.TestCase):
         self.assertEqual(sync["ssh_status"], "online")
         self.assertEqual(sync["sync_status"], "drift")
         self.assertTrue(sync["needs_apply"])
-        self.assertIn("外部删除", sync["diff_summary"])
+        self.assertIn("无法读取", sync["diff_summary"])
+        audit(0, '  chain forward_backup { comment "chain forward {"')
+        sync = runner.compute_sync_status()["hosts"][host]
+        self.assertTrue(sync["needs_apply"])
+        self.assertEqual(sync["sync_status"], "drift")
+        self.assertIn("缺少 forward 链", sync["diff_summary"])
         audit(0)
         self.assertEqual(runner.compute_sync_status()["hosts"][host]["sync_status"], "synced")
 

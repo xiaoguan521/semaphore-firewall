@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>防火墙集中管理控制台</title>
   <link rel="stylesheet" href="/static/style.css?v=20261223i" />
+  <link rel="stylesheet" href="/static/troubleshoot.css?v=20261224a" />
 </head>
 <body>
   <!-- 登录页 -->
@@ -48,6 +49,7 @@
         <button class="nav-item" data-page="zones">🌐 外部地址簿</button>
         <button class="nav-item" data-page="block">🚫 应急封 IP</button>
         <button class="nav-item" data-page="tasks">📜 任务日志与定时</button>
+        <button class="nav-item" data-page="troubleshoot">🩺 故障排查</button>
         <button class="nav-item" data-page="audit">👥 权限与审计</button>
       </nav>
       <div class="sidebar-footer">
@@ -81,6 +83,7 @@
             <p class="page-desc">实时掌握策略下发覆盖与待同步主机、健康/漂移、冲突与僵尸规则、Top 拦截日志与待审批变更</p>
           </div>
           <div class="header-actions">
+            <button class="btn btn-default" onclick="navigateToPage('troubleshoot')">故障排查</button>
             <button class="btn btn-primary" onclick="loadAll()">🔄 刷新看板</button>
           </div>
         </div>
@@ -148,12 +151,77 @@
         </div>
       </section>
 
+      <section id="page-troubleshoot" class="page hidden">
+        <div class="page-header">
+          <div>
+            <h2>故障排查</h2>
+            <p class="page-desc">按现象查步骤，核对主机记录和现场证据。排查页不会下发或重启服务。</p>
+          </div>
+          <div class="header-actions">
+            <button id="diag-emergency" class="btn btn-default">下发后 SSH 失联</button>
+            <a class="btn btn-primary" href="/api/troubleshoot/bundle" download="fw-troubleshoot.zip">下载离线工具包</a>
+          </div>
+        </div>
+        <div class="diag-layout">
+          <div>
+            <div class="card">
+              <label for="diag-search" class="diag-heading">遇到了什么问题？</label>
+              <input id="diag-search" type="search" autocomplete="off" placeholder="搜现象或报错，如 403" />
+              <div id="diag-list" aria-label="排查指南"></div>
+            </div>
+            <div class="card">
+              <h3 class="card-title">读取离线报告</h3>
+              <p class="diag-hint">选择脚本生成的 JSON 文件。仅在当前浏览器中读取，不会上传。</p>
+              <input id="diag-file" type="file" accept=".json,application/json" hidden />
+              <button id="diag-read" class="btn btn-default">选择报告</button>
+              <button id="diag-clear" class="btn btn-default hidden">清除</button>
+              <button id="diag-how" class="link-btn">查看采集命令</button>
+            </div>
+          </div>
+          <div>
+            <div id="diag-report" class="card hidden" aria-live="polite"></div>
+            <div id="diag-context" class="card">
+              <div class="diag-host-row">
+                <label for="diag-host" class="diag-heading">目标主机</label>
+                <select id="diag-host"></select>
+                <button id="diag-preview" class="btn btn-default btn-sm" disabled>生效规则与差异</button>
+                <button id="diag-log" class="btn btn-default btn-sm hidden"></button>
+              </div>
+              <div id="diag-status" class="diag-hint" aria-live="polite"></div>
+              <form id="diag-trace">
+                <div class="diag-flow">
+                  <label>发起主机<select id="diag-src" required></select></label>
+                  <label>协议<select id="diag-proto"><option value="tcp">TCP</option><option value="udp">UDP</option></select></label>
+                  <label>目标端口<input id="diag-port" type="number" min="1" max="65535" placeholder="443" required /></label>
+                  <label>期望<select id="diag-expect"><option value="ALLOW">允许</option><option value="DENY">阻断</option></select></label>
+                  <button class="btn btn-primary" type="submit">仿真入站</button>
+                </div>
+                <p class="diag-hint">仿真仅计算草稿与封禁记录，不发包。外部来源可用<button class="link-btn" type="button" onclick="navigateToPage('topo')">连通拓扑图</button>，转发流量还需检查实际路径。</p>
+                <div id="diag-verdict" class="hidden" aria-live="polite"></div>
+              </form>
+            </div>
+            <details class="card" id="diag-instructions">
+              <summary>如何在现场采集报告？</summary>
+              <p>解压后进入 fw-troubleshoot 目录，保留 scripts 整个目录。在相应 Linux 宿主机使用 Bash 和 Python 3.6+。先用普通权限，无法核实的项目请有权限的人员补查。</p>
+              <p>目标宿主机，替换为该机实际看到的地址、协议和端口</p>
+              <code>bash scripts/diagnose-host.sh --src 192.0.2.1 --dst 198.51.100.2 --proto tcp --port 443 --minutes 15 --json &gt; host.json</code>
+              <p>控制台管理机，默认检查本机 3001 端口</p>
+              <code>bash scripts/diagnose-console.sh --json &gt; console.json</code>
+              <p>Docker 宿主机，可用 --container 指定本机容器名</p>
+              <code>bash scripts/diagnose-docker.sh --json &gt; docker.json</code>
+              <p>退出码 1 表示部分项目无法核实，报告仍可读取。退出码 2 时先检查参数和运行环境。请勿分享凭据、原始日志或 .env。</p>
+            </details>
+            <article class="card" id="diag-guide" aria-live="polite"></article>
+          </div>
+        </div>
+      </section>
+
       <!-- 页面 1：服务器管理 -->
       <section id="page-hosts" class="page hidden">
         <div class="page-header">
           <div>
             <h2>服务器管理</h2>
-            <p class="page-desc">支持 CSV 批量导入导出；显示每台主机的在线/漂移健康状态与最终生效规则</p>
+            <p class="page-desc">支持 CSV 批量导入导出，可核对每台主机的健康状态、规则预览和下发记录</p>
           </div>
           <div class="header-actions">
             <button class="btn write-action btn-default" onclick="runScopedTask('probe_topo')">📡 自探测互通关系</button>
@@ -939,6 +1007,7 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=20261224c"></script>
+  <script src="/static/app.js?v=20261224d"></script>
+  <script src="/static/troubleshoot.js?v=20261224a"></script>
 </body>
 </html>
