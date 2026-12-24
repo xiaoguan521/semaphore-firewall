@@ -43,7 +43,7 @@ jobs:
         run: |
           python3 -m pip install --break-system-packages -r fw-console/requirements.txt
           python3 -m unittest fw-console/tests/test_core.py -v
-          node --test fw-console/tests/test_targets.js
+          node --test fw-console/tests/test_*.js
 
       - name: Run check.yml on localhost across role combinations (with real nft -c -f)
         run: |

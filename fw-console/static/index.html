@@ -40,10 +40,10 @@
       </div>
       <nav class="nav">
         <button class="nav-item active" data-page="dash">📊 安全看板</button>
-        <button class="nav-item" data-page="hosts">🖥️ 服务器管理 <span id="nav-badge-hosts" class="nav-badge hidden">0</span></button>
+        <button class="nav-item" data-page="hosts">🖥️ 服务器管理 <span id="nav-badge-hosts" class="nav-badge hidden" title="待同步主机数">0</span></button>
         <button class="nav-item" data-page="topo">🗺️ 连通拓扑图</button>
         <button class="nav-item" data-page="envs">🏢 环境与隔离域</button>
-        <button class="nav-item" data-page="policies">🔀 访问策略 <span id="nav-badge-policies" class="nav-badge hidden">0</span></button>
+        <button class="nav-item" data-page="policies">🔀 访问策略 <span id="nav-badge-policies" class="nav-badge hidden" title="未完全同步的策略数">0</span></button>
         <button class="nav-item" data-page="changes">📋 变更审批与快照</button>
         <button class="nav-item" data-page="zones">🌐 外部地址簿</button>
         <button class="nav-item" data-page="block">🚫 应急封 IP</button>
@@ -68,8 +68,8 @@
         </div>
         <div class="header-actions">
           <button class="btn btn-default btn-sm" onclick="jumpToPendingHosts()">🔍 查看待同步清单</button>
-          <button class="btn btn-default btn-sm write-action" onclick="checkAllPendingHosts()">📋 预览待同步 Diff</button>
-          <button class="btn btn-danger btn-sm write-action" id="btn-global-apply-pending" onclick="applyAllPendingHosts()">🚀 一键下发待同步</button>
+          <button class="btn btn-default btn-sm write-action" onclick="checkAllPendingHosts()">📋 预览全部待同步 Diff</button>
+          <button class="btn btn-danger btn-sm write-action" id="btn-global-apply-pending" title="覆盖所有授权环境，不受服务器页筛选或勾选影响" onclick="applyAllPendingHosts()">🚀 下发全部待同步</button>
         </div>
       </div>
 
@@ -93,7 +93,7 @@
             <h3 class="card-title" style="margin:0;">🚀 策略待下发 / 未同步服务器</h3>
             <div class="header-actions">
               <button class="btn btn-default btn-xs" onclick="jumpToPendingHosts()">前往服务器页</button>
-              <button class="btn btn-danger btn-xs write-action" id="dash-btn-apply-pending" onclick="applyAllPendingHosts()">🚀 一键下发全部待同步</button>
+              <button class="btn btn-danger btn-xs write-action" id="dash-btn-apply-pending" onclick="applyAllPendingHosts()">🚀 下发全部待同步</button>
             </div>
           </div>
           <div id="dash-pending-list"></div>
@@ -107,8 +107,8 @@
               <div class="muted" id="offline-status-text">规则已固化在各服务器 <code>fw-managed.service</code> 中，下线本控制台不影响现场防护；下次需要调整时再启动即可。</div>
             </div>
             <div class="settings-controls">
-              <button class="btn btn-default btn-sm" onclick="runTask('audit', allHostsTarget())">🔎 恢复上线只读巡检</button>
-              <button class="btn btn-default btn-sm" onclick="checkOfflineAndExport()">📦 安全下线检查 & 导出备份</button>
+              <button class="btn write-action btn-default btn-sm" onclick="runTask('audit', allHostsTarget())">🔎 恢复上线只读巡检</button>
+              <button class="btn btn-default btn-sm" onclick="checkOfflineAndExport()">📦 安全下线检查<span class="admin-only"> &amp; 导出备份</span></button>
             </div>
           </div>
         </div>
@@ -135,7 +135,7 @@
           </div>
         </div>
 
-        <div class="card">
+        <div class="card admin-only">
           <div class="card-head-row">
             <h3 class="card-title" style="margin:0;">🔔 告警通知（企业微信 / 钉钉 / 通用 Webhook）</h3>
           </div>
@@ -156,11 +156,11 @@
             <p class="page-desc">支持 CSV 批量导入导出；显示每台主机的在线/漂移健康状态与最终生效规则</p>
           </div>
           <div class="header-actions">
-            <button class="btn btn-default" onclick="runScopedTask('probe_topo')">📡 自探测互通关系</button>
+            <button class="btn write-action btn-default" onclick="runScopedTask('probe_topo')">📡 自探测互通关系</button>
             <button class="btn btn-default" onclick="openDiscoveredModal()">✨ 待确认连接 (<span id="disc-count">0</span>)</button>
-            <button class="btn btn-default" onclick="openImportModal()">📥 批量导入</button>
+            <button class="btn write-action btn-default" onclick="openImportModal()">📥 批量导入</button>
             <button class="btn btn-default" onclick="exportHosts()">📤 导出 CSV</button>
-            <button class="btn btn-primary" onclick="openHostModal()">+ 添加服务器</button>
+            <button class="btn write-action btn-primary" onclick="openHostModal()">+ 添加服务器</button>
           </div>
         </div>
 
@@ -170,7 +170,7 @@
             <button class="btn btn-default btn-sm write-action" id="btn-scoped-discover" onclick="runScopedTask('discover')">🔍 批量摸底</button>
             <button class="btn btn-default btn-sm write-action" id="btn-scoped-probe" onclick="runScopedTask('probe_topo')">📡 批量探测</button>
             <button class="btn btn-default btn-sm write-action" id="btn-scoped-check" onclick="runScopedTask('check')">📋 批量检查(diff)</button>
-            <button class="btn btn-primary btn-sm hidden write-action" id="btn-apply-pending-hosts" onclick="applyScopedPendingHosts()">⚡ 仅下发待同步 (0)</button>
+            <button class="btn btn-primary btn-sm hidden write-action" id="btn-apply-pending-hosts" title="按当前环境筛选下发，包含未勾选的待同步主机" onclick="applyScopedPendingHosts()">⚡ 下发全部待同步 (0)</button>
             <button class="btn btn-danger btn-sm write-action" id="btn-scoped-apply" onclick="confirmApply(currentHostTarget())">🚀 安全下发</button>
           </div>
         </div>
@@ -179,7 +179,7 @@
           <table class="table">
             <thead>
               <tr>
-                <th style="width:36px;"><input type="checkbox" id="host-check-all" onchange="toggleAllHosts(this.checked)" /></th>
+                <th class="write-action" style="width:36px;"><input type="checkbox" id="host-check-all" onchange="toggleAllHosts(this.checked)" /></th>
                 <th>主机名</th>
                 <th>所属环境</th>
                 <th>IP : 端口</th>
@@ -192,7 +192,7 @@
             </thead>
             <tbody id="hosts-tbody"></tbody>
           </table>
-          <div id="hosts-empty" class="empty-state hidden">暂无服务器，请点击右上角添加或批量导入。</div>
+          <div id="hosts-empty" class="empty-state hidden">暂无服务器。</div>
         </div>
       </section>
 
@@ -286,7 +286,7 @@
             <p class="page-desc">不同环境之间默认严格隔离（DROP），支持按环境控制同域内是否默认互通</p>
           </div>
           <div class="header-actions">
-            <button class="btn btn-primary" onclick="openEnvModal()">+ 新增环境</button>
+            <button class="btn write-action btn-primary" onclick="openEnvModal()">+ 新增环境</button>
           </div>
         </div>
         <div id="envs-grid" class="zones-grid"></div>
@@ -303,7 +303,7 @@
             <button class="btn btn-default" onclick="analyzeAndShow()">🧪 冲突与冗余检测</button>
             <button class="btn btn-default write-action" onclick="runTask('audit', allHostsTarget())">📈 采集命中计数</button>
             <button class="btn btn-default write-action" onclick="runTask('check', allHostsTarget())">📋 预览 Diff</button>
-            <button class="btn btn-danger write-action" id="btn-policies-apply-pending" onclick="applyAllPendingHosts()">🚀 下发待同步主机</button>
+            <button class="btn btn-danger write-action" id="btn-policies-apply-pending" onclick="applyAllPendingHosts()">🚀 下发全部待同步</button>
             <button class="btn btn-primary write-action" onclick="openPolicyModal()">+ 新增策略</button>
           </div>
         </div>
@@ -312,7 +312,7 @@
         <div id="policy-analysis-bar" class="analysis-bar hidden"></div>
 
         <!-- 默认兜底模式切换 -->
-        <div class="card" style="padding:12px 16px;">
+        <div class="card admin-settings" style="padding:12px 16px;">
           <div class="settings-row">
             <div>
               <strong>🛡️ 默认兜底策略</strong>
@@ -333,7 +333,7 @@
           <div id="matrix-wrap" class="matrix-wrap"></div>
         </div>
 
-        <div class="quick-templates">
+        <div class="quick-templates write-action">
           <span class="muted">常用场景一键填入：</span>
           <button class="chip" onclick="openPolicyTemplate('harbor')">🐳 全环境单向拉取 Harbor</button>
           <button class="chip" onclick="openPolicyTemplate('jenkins')">🔧 Jenkins 单向发布</button>
@@ -374,19 +374,19 @@
             <p class="page-desc">遵循「草稿修改 → 提交变更单 → 管理员审批 → 自动拍快照并下发」风控流程，支持版本 Diff 与一键回滚</p>
           </div>
           <div class="header-actions">
-            <button class="btn btn-default" onclick="createManualSnapshot()">📸 手动拍快照</button>
-            <button class="btn btn-primary" onclick="openChangeModal()">📝 提交变更申请</button>
+            <button class="btn write-action btn-default" onclick="createManualSnapshot()">📸 手动拍快照</button>
+            <button class="btn write-action btn-primary" onclick="openChangeModal()">📝 提交变更申请</button>
           </div>
         </div>
 
-        <div class="card">
+        <div class="card admin-settings">
           <div class="settings-row">
             <strong>🔐 审批与安全门禁策略</strong>
             <div class="settings-controls">
               <label class="switch"><input type="checkbox" id="sec-req-approval" /><span>生产环境必须审批后下发</span></label>
               <label class="switch"><input type="checkbox" id="sec-forbid-self" /><span>禁止自提自批</span></label>
               <label class="switch"><input type="checkbox" id="sec-host-key" /><span>开启 SSH 指纹校验</span></label>
-              <button class="btn btn-primary btn-sm" onclick="saveSecuritySettings()">保存门禁</button>
+              <button class="btn admin-only btn-primary btn-sm" onclick="saveSecuritySettings()">保存门禁</button>
             </div>
           </div>
         </div>
@@ -408,7 +408,7 @@
             </thead>
             <tbody id="changes-tbody"></tbody>
           </table>
-          <div id="changes-empty" class="empty-state hidden">暂无变更审批单，修改策略后可点击右上角「提交变更申请」。</div>
+          <div id="changes-empty" class="empty-state hidden">暂无变更审批单。<span class="write-action">修改策略后可点击右上角「提交变更申请」。</span></div>
         </div>
 
         <div class="card">
@@ -438,12 +438,12 @@
             <p class="page-desc">维护办公网/跳板机（<code>mgmt_net</code>）、K8s Pod/Service 网段等外部网段</p>
           </div>
           <div class="header-actions">
-            <button class="btn btn-default" onclick="fillMyIp()">📍 检测本机 IP</button>
-            <button class="btn btn-primary" onclick="openZoneModal()">+ 新增外部网段</button>
+            <button class="btn write-action btn-default" onclick="fillMyIp()">📍 检测本机 IP</button>
+            <button class="btn write-action btn-primary" onclick="openZoneModal()">+ 新增外部网段</button>
           </div>
         </div>
         <div class="alert alert-warn">
-          <strong>⚠️ 下发前必看：</strong><code>mgmt_net</code> 必须包含当前控制台/跳板机出口 IP，否则下发后 SSH 会失联并触发 180 秒自动回滚。
+          <strong>⚠️ 下发前必看：</strong><code>mgmt_net</code> 必须包含当前控制台或跳板机的出口 IP，否则可能导致 SSH 失联。回滚超时以「任务日志与定时」中的设置为准，默认 180 秒。
         </div>
         <div id="zones-grid" class="zones-grid"></div>
       </section>
@@ -456,7 +456,7 @@
             <p class="page-desc">即时加入 nftables 黑名单集合，到期自动解封</p>
           </div>
         </div>
-        <div class="card">
+        <div class="card write-action">
           <form id="block-form">
             <div class="form-row">
               <div class="form-group">
@@ -503,11 +503,11 @@
             <p class="page-desc">实时查看 Ansible 执行日志，配置每日自动纠偏重载</p>
           </div>
           <div class="header-actions">
-            <button class="btn btn-default" onclick="runTask('audit', allHostsTarget())">🔎 全量审计</button>
-            <button class="btn btn-default" onclick="runTask('reconcile', allHostsTarget())">🔄 立即纠偏重载</button>
+            <button class="btn write-action btn-default" onclick="runTask('audit', allHostsTarget())">🔎 全量审计</button>
+            <button class="btn write-action btn-default" onclick="runTask('reconcile', allHostsTarget())">🔄 立即纠偏重载</button>
           </div>
         </div>
-        <div class="card">
+        <div class="card admin-settings">
           <div class="settings-row" style="margin-bottom:12px;">
             <div>
               <strong>每日定时纠偏</strong>
@@ -528,7 +528,7 @@
                 <option value="5">5 台</option>
                 <option value="10">10 台</option>
               </select>
-              <button class="btn btn-primary btn-sm" onclick="saveSettings()">保存设置</button>
+              <button class="btn admin-only btn-primary btn-sm" onclick="saveSettings()">保存设置</button>
             </div>
           </div>
           <div class="settings-row" style="padding-top:12px; border-top:1px solid var(--border);">
@@ -563,16 +563,16 @@
             <p class="page-desc">支持多账号分级权限（admin / operator / auditor / viewer）与全量变更审计留痕（等保合规）</p>
           </div>
           <div class="header-actions">
-            <button class="btn btn-primary" onclick="openUserModal()">+ 新建账号</button>
+            <button class="btn admin-only btn-primary" onclick="openUserModal()">+ 新建账号</button>
           </div>
         </div>
 
         <div class="alert alert-info">
           <strong>🔐 角色说明：</strong>
           <code>admin</code>（全权限 + 审批 + 回滚 + 账号管理）｜
-          <code>operator</code>（编辑主机/策略草稿、提交变更、运行检查/摸底）｜
+          <code>operator</code>（管理主机与策略、运行任务、提交变更，生产下发遵循审批设置）｜
           <code>auditor</code>（只读 + 查看完整操作审计日志）｜
-          <code>viewer</code>（仅查看拓扑与规则）。生产部署建议在前面挂载 HTTPS 反向代理（Caddy/Nginx）。
+          <code>viewer</code>（只读查看主机、策略、拓扑与任务记录）。生产部署建议在前面挂载 HTTPS 反向代理（Caddy/Nginx）。
         </div>
 
         <div class="card">
@@ -852,7 +852,7 @@
       <div class="drawer-header">
         <div><h3 id="log-title">任务日志</h3><span id="log-status-badge" class="badge">running</span></div>
         <div style="display:flex; align-items:center; gap:10px;">
-          <button id="log-stop-btn" class="btn btn-danger btn-xs hidden" onclick="stopCurrentTask()">⏹️ 停止任务</button>
+          <button id="log-stop-btn" class="btn write-action btn-danger btn-xs hidden" onclick="stopCurrentTask()">⏹️ 停止任务</button>
           <button class="close-btn" onclick="closeLogDrawer()">×</button>
         </div>
       </div>
@@ -868,26 +868,26 @@
         <button class="close-btn" onclick="closeModal('disc-modal')">×</button>
       </div>
       <div class="alert alert-info" style="margin-bottom:10px;">
-        来源说明：<code>活跃连接</code> 来自 <code>ss -tnH state established</code>（零额外发包、最准确）；<code>端口可达</code> 来自下方维护的常用端口列表（0.4s 超时）。勾选确认后点 <strong>「一键转为放行策略」</strong>，拓扑图与隔离矩阵会立即同步更新。
+        来源说明：<code>活跃连接</code> 来自 <code>ss -tnH state established</code>（零额外发包、最准确）；<code>端口可达</code> 来自下方维护的常用端口列表（0.4s 超时）。<span class="write-action">勾选确认后点 <strong>「一键转为放行策略」</strong>，拓扑图与隔离矩阵会立即同步更新。</span>
       </div>
-      <div class="card" style="padding:10px 12px; margin-bottom:12px; background:#f8fafc;">
+      <div class="card admin-settings" style="padding:10px 12px; margin-bottom:12px; background:#f8fafc;">
         <div class="form-group" style="margin-bottom:6px;">
-          <label>自定义探测端口列表（点击下方标签可切换选中/取消，也可手动输入逗号分隔）</label>
+          <label>自定义探测端口列表<span class="admin-only">（点击标签切换，也可输入逗号分隔的端口）</span></label>
           <div style="display:flex; gap:8px; align-items:center;">
             <input type="text" id="probe-ports-input" placeholder="22,80,443,3306,5432,6379..." style="flex:1;" oninput="renderProbePortChips()" />
-            <button type="button" class="btn btn-primary btn-sm" onclick="saveProbePorts()">保存探测配置</button>
+            <button type="button" class="btn admin-only btn-primary btn-sm" onclick="saveProbePorts()">保存探测配置</button>
           </div>
           <label style="display:flex; align-items:center; gap:6px; margin-top:8px; font-weight:normal; cursor:pointer;">
             <input type="checkbox" id="probe-active-scan" checked />
             <span>启用主动 TCP 端口探测（取消勾选则仅做 <code>ss</code> 零发包被动采集，适合对扫描敏感的生产内网）</span>
           </label>
-          <div id="probe-port-chips" class="chips" style="margin-top:8px;"></div>
+          <div id="probe-port-chips" class="chips admin-only" style="margin-top:8px;"></div>
         </div>
       </div>
       <table class="table">
         <thead>
           <tr>
-            <th style="width:36px;"><input type="checkbox" id="disc-check-all" onchange="toggleAllDisc(this.checked)" /></th>
+            <th class="write-action" style="width:36px;"><input type="checkbox" id="disc-check-all" onchange="toggleAllDisc(this.checked)" /></th>
             <th>源主机</th>
             <th>目标主机</th>
             <th>协议 / 端口</th>
@@ -897,11 +897,11 @@
         </thead>
         <tbody id="disc-tbody"></tbody>
       </table>
-      <div id="disc-empty" class="empty-state hidden">暂无探测记录，请先点击「📡 自探测互通关系」运行一次只读探测。</div>
+      <div id="disc-empty" class="empty-state hidden">暂无探测记录。<span class="write-action">请先点击「📡 自探测互通关系」运行一次只读探测。</span></div>
       <div class="modal-footer">
-        <button type="button" class="btn btn-default" onclick="clearDiscoveredLinks()">清空记录</button>
+        <button type="button" class="btn write-action btn-default" onclick="clearDiscoveredLinks()">清空记录</button>
         <button type="button" class="btn btn-default" onclick="closeModal('disc-modal')">关闭</button>
-        <button type="button" class="btn btn-primary" onclick="promoteSelectedLinks()">一键转为放行策略</button>
+        <button type="button" class="btn write-action btn-primary" onclick="promoteSelectedLinks()">一键转为放行策略</button>
       </div>
     </div>
   </div>
@@ -939,6 +939,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=20261224b"></script>
+  <script src="/static/app.js?v=20261224c"></script>
 </body>
 </html>
