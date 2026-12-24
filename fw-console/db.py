@@ -9,6 +9,7 @@ import secrets
 import sqlite3
 import threading
 import time
+import zlib
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -176,6 +177,20 @@ def init_db():
                 triggered_by TEXT NOT NULL DEFAULT 'manual',
                 created_at INTEGER NOT NULL,
                 finished_at INTEGER
+            );
+
+            CREATE TABLE IF NOT EXISTS verification_plans (
+                host_id INTEGER PRIMARY KEY REFERENCES hosts(id) ON DELETE CASCADE,
+                endpoint_version INTEGER NOT NULL,
+                task_id INTEGER,
+                plan_sha TEXT NOT NULL,
+                current_json TEXT NOT NULL,
+                previous_json TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS verification_reports (
+                task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+                payload BLOB NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS block_history (
@@ -695,6 +710,7 @@ def upsert_host(data: Dict[str, Any], host_id: Optional[int] = None) -> int:
             prev = conn.execute("SELECT name, ip, ssh_port, env_code FROM hosts WHERE id=?", (host_id,)).fetchone()
             if prev and tuple(prev) != (name, ip, ssh_port, env_code):
                 conn.execute("UPDATE hosts SET endpoint_version=endpoint_version+1 WHERE id=?", (host_id,))
+                conn.execute("DELETE FROM verification_plans WHERE host_id=?", (host_id,))
             if secret:
                 secret_enc = encrypt_secret(secret)
                 conn.execute(
@@ -749,6 +765,7 @@ def update_host_applied_state(
     expected_endpoint: Optional[Dict[str, Any]] = None,
     drift_detail: str = "",
     table_created: bool = False,
+    verification_plan: Optional[Dict[str, Any]] = None,
 ) -> bool:
     """Write the snapshot and its health in one transaction, only to the original endpoint."""
     now = int(time.time())
@@ -776,7 +793,42 @@ def update_host_applied_state(
                 (task_id or 0) if clear or table_created else 0, *identity,
             ),
         )
-        return cur.rowcount == 1
+        if cur.rowcount != 1:
+            return False
+        # Rotate only on an acknowledged write, in the same transaction as the sync baseline.
+        if clear or not verification_plan:
+            conn.execute("DELETE FROM verification_plans WHERE host_id=(SELECT id FROM hosts WHERE name=?)", (name,))
+        else:
+            conn.execute(
+                """INSERT INTO verification_plans
+                   (host_id,endpoint_version,task_id,plan_sha,current_json,previous_json)
+                   SELECT id,endpoint_version,applied_task_id,applied_plan_sha,?,? FROM hosts WHERE name=?
+                   ON CONFLICT(host_id) DO UPDATE SET
+                     previous_json=CASE WHEN excluded.previous_json IS NOT NULL THEN excluded.previous_json
+                                        WHEN endpoint_version=excluded.endpoint_version THEN current_json END,
+                     current_json=excluded.current_json, endpoint_version=excluded.endpoint_version,
+                     task_id=excluded.task_id, plan_sha=excluded.plan_sha""",
+                (json.dumps(verification_plan, ensure_ascii=False), "{}" if table_created else None, name))
+        return True
+
+
+def seed_verification_plans(meta):
+    """Upgrades can recover a matching current plan, never invent its predecessor."""
+    with get_conn() as conn:
+        for name, item in meta.items():
+            ep = item["endpoint"]
+            conn.execute(
+                """INSERT OR IGNORE INTO verification_plans
+                   (host_id,endpoint_version,task_id,plan_sha,current_json)
+                   SELECT id,endpoint_version,applied_task_id,applied_plan_sha,? FROM hosts
+                   WHERE id=? AND name=? AND endpoint_version=? AND applied_plan_sha=?""",
+                (json.dumps(item["verification_plan"], ensure_ascii=False), ep["id"], name,
+                 ep["endpoint_version"], item["desired_plan_sha"]))
+
+
+def verification_plans():
+    with get_conn() as conn:
+        return {r["host_id"]: dict(r) for r in conn.execute("SELECT * FROM verification_plans")}
 
 
 def update_host_health(name: str, status: str, drift_detail: str = "", last_info: Optional[str] = None):
@@ -1397,6 +1449,10 @@ def get_drop_stats(hours: int = 24, host_names: Optional[List[str]] = None) -> D
 def create_task(action: str, target: str, params: Dict[str, Any], triggered_by: str = "manual") -> int:
     now = int(time.time())
     with get_conn() as conn:
+        if action == "verify":
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT 1 FROM tasks WHERE action='verify' AND status='running'").fetchone():
+                raise ValueError("已有验证任务正在执行，请稍后重试")
         cur = conn.execute(
             """
             INSERT INTO tasks(action, target, params_json, status, output, triggered_by, created_at)
@@ -1445,6 +1501,30 @@ def diagnosis_json(task_id: int) -> Optional[str]:
             (task_id,),
         ).fetchone()
     return row[0] if row else None
+
+
+def finish_verification(task_id, report, endpoints):
+    counts = report["counts"]
+    summary = f"通过 {counts['pass']} 项，异常 {counts['fail']} 项，无法确认 {counts['unknown']} 项"
+    blob = zlib.compress(json.dumps(report, ensure_ascii=False, separators=(",", ":")).encode(), 3)
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        for name, ep in endpoints.items():
+            row = conn.execute("SELECT * FROM hosts WHERE name=?", (name,)).fetchone()
+            if not row or any(row[k] != v for k, v in ep.items()):
+                raise ValueError("主机或下发记录已变化，请重新验证")
+        cur = conn.execute(
+            """UPDATE tasks SET status='success',summary=?,output=output || ?,finished_at=?
+               WHERE id=? AND action='verify' AND status='running'""",
+            (summary, summary + "\n", int(time.time()), task_id))
+        if cur.rowcount:
+            conn.execute("INSERT INTO verification_reports(task_id,payload) VALUES (?,?)", (task_id, blob))
+
+
+def verification_json(task_id):
+    with get_conn() as conn:
+        row = conn.execute("SELECT payload FROM verification_reports WHERE task_id=?", (task_id,)).fetchone()
+    return zlib.decompress(row[0]) if row else None
 
 
 def cleanup_stale_running_tasks() -> int:

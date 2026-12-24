@@ -1,0 +1,28 @@
+---
+# Inputs are derived exclusively from the console's frozen, authorized host pairs.
+- name: 验证已纳管主机之间的访问策略
+  hosts: all
+  gather_facts: false
+  become: false
+  tasks:
+    - name: 只读核对本机监听、指定业务连接或本次拦截证据
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -I
+          - -B
+          - -c
+          - "{{ lookup('ansible.builtin.file', playbook_dir ~ '/verify.py') }}"
+          - "{{ fw_verify_phase }}"
+        stdin: "{{ fw_verify_data[inventory_hostname] | to_json }}"
+      when: inventory_hostname in fw_verify_data
+      become: "{{ fw_verify_phase != 'connect' }}"
+      register: fw_result
+      changed_when: false
+      no_log: true
+      timeout: 80
+
+    - name: 按主机回传验证结果
+      ansible.builtin.debug:
+        msg: "__FW_VERIFY__:{{ inventory_hostname }}:{{ fw_result.stdout | b64encode }}"
+      when: inventory_hostname in fw_verify_data and fw_result.stdout is defined

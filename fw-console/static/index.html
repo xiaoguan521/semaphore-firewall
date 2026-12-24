@@ -6,6 +6,7 @@
   <title>防火墙集中管理控制台</title>
   <link rel="stylesheet" href="/static/style.css?v=20261223i" />
   <link rel="stylesheet" href="/static/troubleshoot.css?v=20261224b" />
+  <link rel="stylesheet" href="/static/verification.css?v=20261224a" />
 </head>
 <body>
   <!-- 登录页 -->
@@ -45,6 +46,7 @@
         <button class="nav-item" data-page="topo">🗺️ 连通拓扑图</button>
         <button class="nav-item" data-page="envs">🏢 环境与隔离域</button>
         <button class="nav-item" data-page="policies">🔀 访问策略 <span id="nav-badge-policies" class="nav-badge hidden" title="未完全同步的策略数">0</span></button>
+        <button class="nav-item" data-page="verification">✅ 策略验证</button>
         <button class="nav-item" data-page="changes">📋 变更审批与快照</button>
         <button class="nav-item" data-page="zones">🌐 外部地址簿</button>
         <button class="nav-item" data-page="block">🚫 应急封 IP</button>
@@ -258,6 +260,7 @@
             <p class="page-desc">支持 CSV 批量导入导出，可核对每台主机的健康状态、规则预览和下发记录</p>
           </div>
           <div class="header-actions">
+            <button class="btn btn-default" onclick="navigateToPage('verification')">策略验证</button>
             <button class="btn write-action btn-default" onclick="runScopedTask('probe_topo')">📡 自探测互通关系</button>
             <button class="btn btn-default" onclick="openDiscoveredModal()">✨ 待确认连接 (<span id="disc-count">0</span>)</button>
             <button class="btn write-action btn-default" onclick="openImportModal()">📥 批量导入</button>
@@ -402,6 +405,7 @@
             <p class="page-desc">清晰追踪每条策略下发覆盖的服务器状态，支持一键同步待下发主机、显式 DENY/ALLOW、冲突检测与命中计数</p>
           </div>
           <div class="header-actions">
+            <button class="btn btn-default" onclick="navigateToPage('verification')">策略验证</button>
             <button class="btn btn-default" onclick="policyCommands.open()">预览下发命令</button>
             <button class="btn btn-default" onclick="analyzeAndShow()">🧪 冲突与冗余检测</button>
             <button class="btn btn-default write-action" onclick="runTask('audit', allHostsTarget())">📈 采集命中计数</button>
@@ -700,6 +704,83 @@
           <div id="audit-empty" class="empty-state hidden">暂无审计日志或当前角色无权查看。</div>
         </div>
       </section>
+      <section id="page-verification" class="page hidden">
+        <div class="page-header">
+          <div>
+            <h2>策略验证</h2>
+            <p class="page-desc">从来源主机验证目标主机的入站访问。每个方向、协议和端口单独判定。</p>
+          </div>
+          <div class="header-actions">
+            <select id="vf-history" aria-label="查看历史验证报告"></select>
+            <button id="vf-new" class="btn btn-default hidden">新建验证</button>
+          </div>
+        </div>
+        <form id="vf-form" class="card" autocomplete="off">
+          <fieldset id="vf-choices">
+            <legend>验证范围</legend>
+            <div class="vf-modes">
+              <label><input type="radio" name="mode" value="incremental" checked />增量验证<small>最近下发的变化</small></label>
+              <label><input type="radio" name="mode" value="environment" />环境验证<small>指定环境之间</small></label>
+              <label><input type="radio" name="mode" value="policy" />单策略验证<small>指定策略覆盖的主机</small></label>
+              <label><input type="radio" name="mode" value="full" />全量验证<small>全部授权主机之间</small></label>
+            </div>
+            <div class="vf-controls">
+              <div id="vf-envs" class="vf-controls hidden">
+                <label>来源环境<select id="vf-src"></select></label>
+                <span aria-hidden="true">→</span>
+                <label>目标环境<select id="vf-dst"></select></label>
+                <label><input type="checkbox" id="vf-both" />同时验证反向</label>
+              </div>
+              <label id="vf-policy-wrap" class="hidden">访问策略<select id="vf-policy"></select></label>
+              <label>筛选端口<input id="vf-ports" placeholder="留空使用策略和探测端口" maxlength="768" /></label>
+              <button id="vf-preview" type="submit" class="btn btn-default">刷新预览</button>
+            </div>
+          </fieldset>
+          <p id="vf-help" class="vf-note"></p>
+          <div class="vf-start">
+            <div><strong id="vf-range"></strong><p class="vf-note" id="vf-access"></p></div>
+            <button id="vf-run" type="button" disabled class="btn btn-primary write-action">开始验证</button>
+          </div>
+        </form>
+        <div id="vf-message" class="alert alert-info hidden" role="status"></div>
+        <div id="vf-panel" class="card hidden">
+          <div class="toolbar">
+            <div><h3 id="vf-title"></h3><div id="vf-meta" class="vf-note"></div></div>
+            <div id="vf-downloads" class="header-actions hidden">
+              <a id="vf-csv" class="btn btn-primary" download>下载 CSV 报告</a>
+              <a id="vf-json" class="btn btn-default" download>下载 JSON</a>
+            </div>
+          </div>
+          <p id="vf-warning" class="alert alert-warn hidden"></p>
+          <div id="vf-summary"></div>
+          <div id="vf-matrix" class="matrix-wrap"></div>
+          <p id="vf-caption" class="vf-note"></p>
+        </div>
+        <div class="card hidden" id="vf-detail">
+          <div class="toolbar">
+            <h3 id="vf-detail-title">验证明细</h3>
+            <div class="vf-controls">
+              <button id="vf-all" class="btn btn-default btn-sm hidden">全部方向</button>
+              <select id="vf-status" aria-label="按验证结果筛选">
+                <option value="">全部结果</option><option value="fail">异常</option>
+                <option value="unknown">无法确认</option><option value="pass">通过</option>
+              </select>
+              <input id="vf-search" type="search" aria-label="筛选验证明细" placeholder="主机、IP、端口、策略" />
+            </div>
+          </div>
+          <div class="matrix-wrap">
+            <table class="table">
+              <thead><tr><th>来源主机</th><th>目标主机</th><th>协议 / 端口</th><th>预期命中规则</th><th>预期</th><th>实际</th><th>判定</th><th>依据</th></tr></thead>
+              <tbody id="vf-rows"></tbody>
+            </table>
+          </div>
+          <div class="vf-controls vf-pager">
+            <span id="vf-page"></span>
+            <button class="btn btn-default btn-sm" id="vf-prev">上一页</button>
+            <button class="btn btn-default btn-sm" id="vf-next">下一页</button>
+          </div>
+        </div>
+      </section>
     </main>
   </div>
 
@@ -957,6 +1038,7 @@
         <div><h3 id="log-title">任务日志</h3><span id="log-status-badge" class="badge">running</span></div>
         <div style="display:flex; align-items:center; gap:10px;">
           <button id="log-stop-btn" class="btn write-action btn-danger btn-xs hidden" onclick="stopCurrentTask()">⏹️ 停止任务</button>
+          <button id="log-verify-btn" class="btn btn-primary btn-sm hidden" onclick="closeLogDrawer(); navigateToPage('verification')">验证下发结果</button>
           <button class="close-btn" onclick="closeLogDrawer()">×</button>
         </div>
       </div>
@@ -1091,7 +1173,8 @@
     </div>
   </div>
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=20261224e"></script>
+  <script src="/static/app.js?v=20261224f"></script>
+  <script src="/static/verification.js?v=20261224a"></script>
   <script src="/static/policy-commands.js?v=20261224a"></script>
   <script src="/static/diagnosis.js?v=20261224a"></script>
   <script src="/static/troubleshoot.js?v=20261224b"></script>

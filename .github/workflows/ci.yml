@@ -42,7 +42,7 @@ jobs:
         working-directory: .
         run: |
           python3 -m pip install --break-system-packages -r fw-console/requirements.txt
-          python3 -m unittest fw-console/tests/test_core.py -v
+          python3 -m unittest discover -s fw-console/tests -v
           for script in .agents/skills/fw-troubleshoot/scripts/*.sh; do bash -n "$script"; done
           python3 -m unittest discover -s .agents/skills/fw-troubleshoot/tests -v
           node --test fw-console/tests/test_*.js

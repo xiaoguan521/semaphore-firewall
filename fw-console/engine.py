@@ -437,6 +437,12 @@ def compile_firewall_plan() -> Dict[str, Any]:
         host_desired_meta[hname] = {
             "endpoint": db.host_endpoint(h),
             "desired_plan_sha": desired_plan_sha,
+            # Preserve the exact ordered, resolved rules without changing the sync hash.
+            "verification_plan": {
+                **plan_payload,
+                "rules": [dict(norm, policy_id=r.get("_policy_id"), policy_name=r.get("_policy_name"))
+                          for norm, r in zip(norm_rules, per_host_rules[hname])],
+            },
             "desired_policies": desired_policies,
             "rule_count": len(rows),
             "applied_snapshot": {

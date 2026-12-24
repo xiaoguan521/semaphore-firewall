@@ -35,6 +35,7 @@ const state = {
 };
 
 const ACTION_LABELS = {
+  verify: '策略验证',
   diagnose: '只读诊断',
   discover: '🔍 摸底探测', check: '📋 检查预览(diff)', apply: '🚀 下发规则',
   audit: '🔎 规则审计', block_ip: '🚫 应急封 IP', reconcile: '🔄 纠偏重载',
@@ -128,6 +129,7 @@ function escJs(str) {
 
 function showLogin() {
   state.user = null;
+  if (typeof policyVerification !== 'undefined') policyVerification.reset();
   if (typeof policyCommands !== 'undefined') policyCommands.close();
   if (typeof troubleshooter !== 'undefined') troubleshooter.reset();
   document.body.classList.add('role-readonly', 'role-nonadmin');
@@ -229,10 +231,11 @@ async function loadAll() {
   }
 }
 
-function navigateToPage(page) {
+function navigateToPage(page, options) {
   document.querySelectorAll('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.page === page));
   document.querySelectorAll('.page').forEach((p) => p.classList.toggle('hidden', p.id !== `page-${page}`));
   if (page === 'troubleshoot') troubleshooter.refresh();
+  if (page === 'verification') policyVerification.open(options);
 }
 
 function jumpToPendingHosts() {
@@ -935,6 +938,7 @@ function renderPolicies() {
         <td>
           <div class="ops-cell">
             <button class="btn ${hasPending ? 'btn-danger' : 'btn-default'} btn-xs" onclick="openPolicyDeployModal(${p.id})">${hasPending ? '详情 / 下发' : '详情'}</button>
+            ${p.enabled ? `<button class="btn btn-default btn-xs" onclick="policyVerification.forPolicy(${Number(p.id)})">验证</button>` : ''}
             <button class="btn btn-default btn-xs write-action" onclick="openPolicyModal(${p.id})">编辑</button>
             <button class="btn btn-default btn-xs write-action" onclick="deletePolicy(${p.id})">删除</button>
           </div>
@@ -1534,6 +1538,11 @@ function renderTasksPage() {
   renderTaskRows();
 }
 
+function taskStatusLabel(task) {
+  if (task.action === 'verify' && task.status === 'success') return '报告已生成';
+  return STATUS_LABELS[task.status] || task.status;
+}
+
 function renderTaskRows() {
   const tbody = document.getElementById('tasks-tbody');
   const empty = document.getElementById('tasks-empty');
@@ -1541,9 +1550,14 @@ function renderTaskRows() {
   empty.classList.add('hidden');
   tbody.innerHTML = state.tasks.map((t) => {
     const stopBtn = t.status === 'running' ? `<button class="btn btn-danger btn-xs write-action" onclick="stopTask(${t.id})">停止</button>` : '';
-    const report = t.action === 'diagnose' && t.status === 'success'
-      ? `<a class="btn btn-default btn-xs" href="/api/tasks/${Number(t.id)}/report" download>下载报告</a>` : '';
-    return `<tr><td>#${t.id}</td><td>${ACTION_LABELS[t.action] || esc(t.action)}</td><td>${esc(t.target)}</td><td>${esc(t.triggered_by)}</td><td><span class="badge badge-${t.status}">${STATUS_LABELS[t.status] || t.status}</span></td><td><span class="muted">${esc(t.summary || '-')}</span></td><td>${fmtTime(t.created_at)}</td><td>${t.finished_at ? Math.max(1, t.finished_at - t.created_at) + 's' : '运行中'}</td><td><div class="ops-cell">${stopBtn}${report}<button class="btn btn-default btn-xs" onclick="openLogDrawer(${t.id})">查看日志</button></div></td></tr>`;
+    let report = '';
+    if (t.action === 'verify' && t.status === 'success') {
+      report = `<button class="btn btn-default btn-xs" onclick="policyVerification.view(${Number(t.id)})">查看矩阵</button>
+        <a class="btn btn-default btn-xs" href="/api/tasks/${Number(t.id)}/report?format=csv" download>下载报告</a>`;
+    } else if (t.action === 'diagnose' && t.status === 'success') {
+      report = `<a class="btn btn-default btn-xs" href="/api/tasks/${Number(t.id)}/report" download>下载报告</a>`;
+    }
+    return `<tr><td>#${t.id}</td><td>${ACTION_LABELS[t.action] || esc(t.action)}</td><td>${esc(t.target)}</td><td>${esc(t.triggered_by)}</td><td><span class="badge badge-${t.status}">${taskStatusLabel(t)}</span></td><td><span class="muted">${esc(t.summary || '-')}</span></td><td>${fmtTime(t.created_at)}</td><td>${t.finished_at ? Math.max(1, t.finished_at - t.created_at) + 's' : '运行中'}</td><td><div class="ops-cell">${stopBtn}${report}<button class="btn btn-default btn-xs" onclick="openLogDrawer(${t.id})">查看日志</button></div></td></tr>`;
   }).join('');
 }
 
@@ -2005,15 +2019,22 @@ function stopCurrentTask() {
 
 async function openLogDrawer(taskId) {
   state._currentLogTaskId = taskId;
+  document.getElementById('log-verify-btn').classList.add('hidden');
   document.getElementById('log-drawer').classList.remove('hidden'); clearInterval(state.logPollTimer);
   const poll = async () => {
     try {
       const t = await api(`/api/tasks/${taskId}`);
       document.getElementById('log-title').textContent = `任务 #${t.id} · ${ACTION_LABELS[t.action] || t.action} (${t.target})`;
-      const b = document.getElementById('log-status-badge'); b.className = `badge badge-${t.status}`; b.textContent = STATUS_LABELS[t.status] || t.status;
+      const b = document.getElementById('log-status-badge'); b.className = `badge badge-${t.status}`; b.textContent = taskStatusLabel(t);
       document.getElementById('log-stop-btn')?.classList.toggle('hidden', t.status !== 'running');
       const pre = document.getElementById('log-output'); pre.textContent = t.output || '等待输出...'; pre.scrollTop = pre.scrollHeight;
-      if (t.status !== 'running') { clearInterval(state.logPollTimer); await loadAll(); }
+      if (t.status !== 'running') {
+        clearInterval(state.logPollTimer); await loadAll();
+        const latest = state.hosts.filter(h => h.applied_task_id).sort((a, b) =>
+          b.applied_at - a.applied_at || b.applied_task_id - a.applied_task_id)[0];
+        document.getElementById('log-verify-btn').classList.toggle('hidden',
+          !['apply', 'reconcile'].includes(t.action) || latest?.applied_task_id !== t.id);
+      }
     } catch { clearInterval(state.logPollTimer); }
   };
   await poll(); state.logPollTimer = setInterval(poll, 1500);

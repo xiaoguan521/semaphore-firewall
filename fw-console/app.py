@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import io
 import ipaddress
+import json
 import os
 import re
 import sys
@@ -11,7 +12,7 @@ import time
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import Cookie, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, PlainTextResponse
@@ -21,6 +22,7 @@ from pydantic import BaseModel, Field
 import db
 import runner
 import troubleshoot
+import verification
 
 APP_DIR = Path(__file__).parent
 STATIC_DIR = APP_DIR / "static"
@@ -38,6 +40,7 @@ async def lifespan(_: FastAPI):
     db.init_db()
     db.cleanup_stale_running_tasks()
     db.cleanup_old_records()
+    verification.seed_baselines()
     runner.cleanup_stale_workdirs()
     threading.Thread(target=_scheduler_loop, daemon=True).start()
     yield
@@ -290,6 +293,20 @@ class CommandPreviewReq(BaseModel):
     ip: str = Field("", max_length=45)
     ssh_port: int = Field(22, ge=1, le=65535)
     tags: List[str] = Field(default_factory=list, max_length=64)
+
+
+class VerificationReq(BaseModel):
+    model_config = {"extra": "forbid"}
+    mode: Literal["incremental", "environment", "policy", "full"] = "incremental"
+    src_env: Optional[str] = None
+    dst_env: Optional[str] = None
+    both: bool = False
+    policy_id: Optional[int] = Field(None, gt=0)
+    ports: List[int] = Field(default_factory=list, max_length=128)
+
+
+class VerificationRunReq(VerificationReq):
+    plan_id: str = Field(pattern="^[a-f0-9]{64}$")
 
 
 class SettingsReq(BaseModel):
@@ -1029,8 +1046,51 @@ def api_clear_discovered_links(user: Dict[str, Any] = Depends(require_roles("adm
     return {"ok": True}
 
 
+def _verification_plan(req: VerificationReq, user):
+    if any(not 1 <= port <= 65535 for port in req.ports):
+        raise HTTPException(400, "端口必须在 1–65535 之间")
+    options = req.model_dump(exclude={"plan_id"}, exclude_none=True)
+    if req.mode == "environment":
+        for code in (req.src_env, req.dst_env):
+            if code:
+                _assert_env_allowed(user, code)
+    elif req.src_env or req.dst_env or req.both:
+        raise HTTPException(400, "只有环境验证可指定来源和目标环境")
+    if req.mode != "policy" and req.policy_id is not None:
+        raise HTTPException(400, "只有单策略验证可指定策略")
+    try:
+        return verification.build(options, user.get("allowed_envs") or [])
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+
+
+@app.post("/api/verification/preview")
+def api_verification_preview(req: VerificationReq, user: Dict[str, Any] = Depends(require_auth)):
+    return _verification_plan(req, user)["preview"]
+
+
+@app.post("/api/verification/run")
+def api_verification_run(req: VerificationRunReq, user: Dict[str, Any] = Depends(require_roles("admin", "operator"))):
+    plan = _verification_plan(req, user)
+    if req.plan_id != plan["preview"]["plan_id"]:
+        raise HTTPException(409, "验证范围、主机或策略已变化，请重新预览")
+    if not plan["rows"]:
+        raise HTTPException(400, "没有可以验证的主机对和端口")
+    try:
+        task_id = runner.start_verification(plan, user)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from None
+    db.add_audit_log(user["username"], user["role"], "run_verify", "task", str(task_id),
+                     f"{verification.MODES[req.mode]}，共 {len(plan['rows'])} 项")
+    return {"task_id": task_id}
+
+
 def _task_in_scope(task: Dict[str, Any], user: Dict[str, Any]) -> bool:
     # Bind access to the environment recorded by the server, even after a host moves.
+    if task["action"] == "verify":
+        codes = task["params"].get("env_codes")
+        scope = user.get("allowed_envs") or []
+        return bool(codes) and ("*" in scope or set(codes).issubset(scope))
     return task["action"] != "diagnose" or _env_allowed(user, task["params"].get("env_code", ""))
 
 
@@ -1048,13 +1108,20 @@ def api_get_task(task_id: int, user: Dict[str, Any] = Depends(require_auth)):
 
 
 @app.get("/api/tasks/{task_id}/report")
-def api_diagnosis_report(task_id: int, user: Dict[str, Any] = Depends(require_auth)):
+def api_diagnosis_report(task_id: int, user: Dict[str, Any] = Depends(require_auth),
+                         format: Literal["json", "csv"] = "json"):
     task = api_get_task(task_id, user)
-    report = db.diagnosis_json(task_id)
+    verify = task["action"] == "verify"
+    report = db.verification_json(task_id) if verify else db.diagnosis_json(task_id)
     if not report:
-        raise HTTPException(status_code=404, detail="该任务没有可用的诊断报告")
-    filename = f"fw-diagnose-{task['params']['mode']}-{task_id}.json"
-    return Response(content=report, media_type="application/json",
+        raise HTTPException(status_code=404, detail="该任务没有可用的报告")
+    if format == "csv":
+        if not verify:
+            raise HTTPException(400, "诊断报告仅提供 JSON 格式")
+        report = verification.as_csv(json.loads(report))
+    filename = (f"fw-verification-{task_id}.{format}" if verify
+                else f"fw-diagnose-{task['params']['mode']}-{task_id}.json")
+    return Response(content=report, media_type="text/csv" if format == "csv" else "application/json",
                     headers={"Content-Disposition": f'attachment; filename="{filename}"',
                              "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
 
