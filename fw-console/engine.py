@@ -5,13 +5,14 @@ import json
 import os
 import re
 import threading
+import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import db
 
 _CACHE_LOCK = threading.Lock()
 _PLAN_CACHE: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
-_SYNC_CACHE: Dict[Tuple[Tuple[Any, ...], Tuple[str, ...]], Dict[str, Any]] = {}
+_SYNC_CACHE: Dict[Tuple[Tuple[Any, ...], Tuple[str, ...]], Tuple[Optional[int], Dict[str, Any]]] = {}
 
 
 def _stat_sig(path_s: str) -> Tuple[int, int]:
@@ -425,6 +426,7 @@ def compile_firewall_plan() -> Dict[str, Any]:
             }
 
         host_desired_meta[hname] = {
+            "endpoint": db.host_endpoint(h),
             "desired_plan_sha": desired_plan_sha,
             "desired_policies": desired_policies,
             "rule_count": len(rows),
@@ -547,6 +549,7 @@ def compile_firewall_plan() -> Dict[str, Any]:
         "matrix": matrix,
         "matrix_deny": matrix_deny,
         "default_policy": default_policy,
+        "log_drops": log_drops,
         "envs": envs,
         "host_preview": host_preview,
         "host_desired_meta": host_desired_meta,
@@ -576,7 +579,9 @@ def compute_sync_status(
         with _CACHE_LOCK:
             cached_sync = _SYNC_CACHE.get((db_key, env_key))
         if cached_sync is not None:
-            return copy.deepcopy(cached_sync)
+            expires_at, cached_result = cached_sync
+            if expires_at is None or time.time() < expires_at:
+                return copy.deepcopy(cached_result)
         plan = compile_firewall_plan()
 
     all_hosts = db.list_hosts(include_secret=False)
@@ -589,7 +594,7 @@ def compute_sync_status(
         hosts = all_hosts
 
     desired_meta_map = plan.get("host_desired_meta") or {}
-    active_blocks_map = db.get_active_blocked_ips_by_host(hosts)
+    block_expirations = db.get_block_expirations_by_host(hosts)
     host_sync: Dict[str, Dict[str, Any]] = {}
     pending_host_names: List[str] = []
 
@@ -756,12 +761,14 @@ def compute_sync_status(
             "ip": h["ip"],
             "env_code": h["env_code"],
             "health_status": health,
+            "ssh_status": h["ssh_status"],
             "sync_status": sync_status,
             "needs_apply": needs_apply,
             "desired_rule_count": rule_count,
             "applied_at": h.get("applied_at"),
             "applied_task_id": h.get("applied_task_id"),
-            "active_block_ips": active_blocks_map.get(hname) or [],
+            "active_block_ips": list(block_expirations[hname]),
+            "block_expires_at": block_expirations[hname],
             "diff_summary": diff_summary,
             "diff": {
                 "added": added,
@@ -782,6 +789,16 @@ def compute_sync_status(
             ah_pols = ah_snap.get("policies") if isinstance(ah_snap.get("policies"), dict) else {}
             global_policy_pids.update(ah_pols.keys())
 
+    # Disabled policies have no desired rules. Resolve their declared targets too,
+    # so an in-scope disabled policy stays editable even before its first deployment.
+    match_visible = _match_hosts_fn(hosts)
+
+    def visible_target(policy: Dict[str, Any], side: str) -> bool:
+        kind, value = policy[side + "_type"], policy[side + "_value"]
+        if kind == "env":
+            return bool(set(_split_vals(value)).intersection(allowed_envs or []))
+        return bool(match_visible(kind, value))
+
     # Per-policy deployment coverage
     policy_sync: Dict[str, Dict[str, Any]] = {}
     total_enabled_policies = 0
@@ -795,7 +812,6 @@ def compute_sync_status(
         synced_c = outdated_c = not_applied_c = drift_c = unknown_c = stale_c = 0
 
         if enabled:
-            total_enabled_policies += 1
             for h in hosts:
                 hname = h["name"]
                 hs = host_sync[hname]
@@ -873,6 +889,8 @@ def compute_sync_status(
                 p_status = "not_applied"
                 pending_policies += 1
 
+            if p_status != "out_of_scope":
+                total_enabled_policies += 1
             policy_sync[pid_s] = {
                 "policy_id": p["id"],
                 "enabled": True,
@@ -908,6 +926,11 @@ def compute_sync_status(
                         "applied_task_id": h.get("applied_task_id"),
                     })
             pending_hosts = [e["name"] for e in entries]
+            if is_env_restricted and not stale_c and not (
+                visible_target(p, "dst") or (p["direction"] == "bidirectional" and visible_target(p, "src"))
+            ):
+                policy_sync[pid_s] = {"status": "out_of_scope"}
+                continue
             if stale_c > 0:
                 pending_policies += 1
             policy_sync[pid_s] = {
@@ -945,10 +968,13 @@ def compute_sync_status(
         },
     }
     if use_cache and db_key is not None:
+        # Expiry happens without a SQLite write. Stop reusing this result at the
+        # first visible expiration, even on a completely idle console.
+        expires_at = min((t for ips in block_expirations.values() for t in ips.values()), default=None)
         with _CACHE_LOCK:
             for k in [k for k in _SYNC_CACHE if k[0] != db_key]:
                 _SYNC_CACHE.pop(k, None)
-            _SYNC_CACHE[(db_key, env_key)] = res
+            _SYNC_CACHE[(db_key, env_key)] = (expires_at, res)
         return copy.deepcopy(res)
     return res
 

@@ -290,11 +290,16 @@ def init_db():
             ("hosts", "applied_policies_json", "TEXT NOT NULL DEFAULT '{}'"),
             ("hosts", "applied_at", "INTEGER"),
             ("hosts", "applied_task_id", "INTEGER"),
+            ("hosts", "endpoint_version", "INTEGER NOT NULL DEFAULT 0"),
+            ("hosts", "ssh_status", "TEXT NOT NULL DEFAULT 'unknown'"),
+            ("hosts", "block_reset_task_id", "INTEGER NOT NULL DEFAULT 0"),
             ("change_requests", "snapshot_id", "INTEGER"),
         ]
         for tbl, col, ddl in migrations:
             if not _column_exists(conn, tbl, col):
                 conn.execute(f"ALTER TABLE {tbl} ADD COLUMN {col} {ddl}")
+                if tbl == "hosts" and col == "ssh_status":
+                    conn.execute("UPDATE hosts SET ssh_status=health_status WHERE health_status IN ('online','offline')")
         conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_drop_logs_hash ON drop_logs(log_hash) WHERE log_hash != ''"
         )
@@ -574,6 +579,11 @@ def delete_environment(code: str):
 
 
 # --- Hosts ---
+def host_endpoint(host: Dict[str, Any]) -> Dict[str, Any]:
+    """Identity captured for authorization, inventory and conditional write-back."""
+    return {key: host[key] for key in ("id", "ip", "ssh_port", "env_code", "endpoint_version")}
+
+
 def _parse_json_obj(raw: Optional[str]) -> Dict[str, Any]:
     if not raw:
         return {}
@@ -603,6 +613,8 @@ def list_hosts(include_secret: bool = False) -> List[Dict[str, Any]]:
             "notes": r["notes"],
             "last_info": r["last_info"],
             "health_status": r["health_status"] or "unknown",
+            "ssh_status": r["ssh_status"],
+            "endpoint_version": r["endpoint_version"],
             "drift_detail": r["drift_detail"] or "",
             "applied_cfg_sha": r["applied_cfg_sha"] if "applied_cfg_sha" in keys else "",
             "applied_plan_sha": r["applied_plan_sha"] if "applied_plan_sha" in keys else "",
@@ -638,6 +650,8 @@ def get_host(host_id: int) -> Optional[Dict[str, Any]]:
         "notes": r["notes"],
         "last_info": r["last_info"],
         "health_status": r["health_status"] or "unknown",
+        "ssh_status": r["ssh_status"],
+        "endpoint_version": r["endpoint_version"],
         "drift_detail": r["drift_detail"] or "",
         "applied_cfg_sha": r["applied_cfg_sha"] if "applied_cfg_sha" in keys else "",
         "applied_plan_sha": r["applied_plan_sha"] if "applied_plan_sha" in keys else "",
@@ -651,6 +665,8 @@ def get_host(host_id: int) -> Optional[Dict[str, Any]]:
 def upsert_host(data: Dict[str, Any], host_id: Optional[int] = None) -> int:
     now = int(time.time())
     name = data["name"].strip()
+    if name == "all":
+        raise ValueError("all 是全量操作的保留字，请使用其他主机名")
     ip = data["ip"].strip()
     ssh_port = int(data.get("ssh_port", 22))
     ssh_user = data.get("ssh_user", "root").strip() or "root"
@@ -673,8 +689,11 @@ def upsert_host(data: Dict[str, Any], host_id: Optional[int] = None) -> int:
             )
             return cur.lastrowid
         else:
-            prev = conn.execute("SELECT ip FROM hosts WHERE id=?", (host_id,)).fetchone()
-            ip_changed = bool(prev and (prev["ip"] or "").strip() != ip)
+            # Serialize the read and edit. A -> B -> A must also invalidate an in-flight job.
+            conn.execute("BEGIN IMMEDIATE")
+            prev = conn.execute("SELECT name, ip, ssh_port, env_code FROM hosts WHERE id=?", (host_id,)).fetchone()
+            if prev and tuple(prev) != (name, ip, ssh_port, env_code):
+                conn.execute("UPDATE hosts SET endpoint_version=endpoint_version+1 WHERE id=?", (host_id,))
             if secret:
                 secret_enc = encrypt_secret(secret)
                 conn.execute(
@@ -694,13 +713,14 @@ def upsert_host(data: Dict[str, Any], host_id: Optional[int] = None) -> int:
                     """,
                     (name, ip, ssh_port, ssh_user, auth_type, env_code, tags_json, notes, now, host_id),
                 )
-            if ip_changed:
+            if prev and prev["ip"] != ip:
                 conn.execute(
                     """
                     UPDATE hosts
                     SET applied_cfg_sha='', applied_plan_sha='', applied_policies_json='{}',
                         applied_at=NULL, applied_task_id=NULL, health_status='unknown',
-                        drift_detail='', updated_at=?
+                        drift_detail='', ssh_status='unknown', last_info='', last_check_at=NULL,
+                        block_reset_task_id=(SELECT COALESCE(MAX(id), 0) FROM tasks), updated_at=?
                     WHERE id=?
                     """,
                     (now, host_id),
@@ -724,49 +744,66 @@ def update_host_applied_state(
     applied_policies: Optional[Dict[str, Any]] = None,
     task_id: Optional[int] = None,
     clear: bool = False,
-):
+    *,
+    expected_endpoint: Optional[Dict[str, Any]] = None,
+    drift_detail: str = "",
+    table_created: bool = False,
+) -> bool:
+    """Write the snapshot and its health in one transaction, only to the original endpoint."""
     now = int(time.time())
+    status = "unknown" if clear else ("drift" if drift_detail else "online")
+    where = "name=?"
+    identity = [name]
+    if expected_endpoint is not None:
+        where += " AND id=? AND ip=? AND ssh_port=? AND env_code=? AND endpoint_version=?"
+        identity.extend(expected_endpoint[k] for k in ("id", "ip", "ssh_port", "env_code", "endpoint_version"))
     with get_conn() as conn:
-        if clear:
-            conn.execute(
-                """
-                UPDATE hosts
-                SET applied_cfg_sha='', applied_plan_sha='', applied_policies_json='{}',
-                    applied_at=NULL, applied_task_id=NULL, updated_at=?
-                WHERE name=?
-                """,
-                (now, name),
-            )
-        else:
-            pol_json = json.dumps(applied_policies or {}, ensure_ascii=False)
-            conn.execute(
-                """
-                UPDATE hosts
-                SET applied_cfg_sha=?, applied_plan_sha=?, applied_policies_json=?,
-                    applied_at=?, applied_task_id=?, updated_at=?
-                WHERE name=?
-                """,
-                ((cfg_sha or "").strip(), (plan_sha or "").strip(), pol_json, now, task_id, now, name),
-            )
+        cur = conn.execute(
+            f"""
+            UPDATE hosts
+            SET applied_cfg_sha=?, applied_plan_sha=?, applied_policies_json=?,
+                applied_at=?, applied_task_id=?, updated_at=?, last_check_at=?,
+                health_status=?, drift_detail=?, ssh_status='online',
+                block_reset_task_id=MAX(block_reset_task_id, ?)
+            WHERE {where}
+            """,
+            (
+                "" if clear else cfg_sha.strip(), "" if clear else plan_sha.strip(),
+                json.dumps({} if clear else (applied_policies or {}), ensure_ascii=False),
+                None if clear else now, None if clear else task_id, now, now, status,
+                "已一键撤回 fw_managed 规则表" if clear else drift_detail,
+                (task_id or 0) if clear or table_created else 0, *identity,
+            ),
+        )
+        return cur.rowcount == 1
 
 
 def update_host_health(name: str, status: str, drift_detail: str = "", last_info: Optional[str] = None):
+    """An audit can confirm or clear drift. Connectivity probes cannot."""
     now = int(time.time())
     with get_conn() as conn:
-        if last_info is not None:
-            conn.execute(
-                "UPDATE hosts SET health_status=?, drift_detail=?, last_check_at=?, last_info=?, updated_at=? WHERE name=?",
-                (status, drift_detail, now, last_info, now, name),
-            )
-        else:
-            conn.execute(
-                "UPDATE hosts SET health_status=?, drift_detail=?, last_check_at=?, updated_at=? WHERE name=?",
-                (status, drift_detail, now, now, name),
-            )
+        conn.execute(
+            """UPDATE hosts SET health_status=?, drift_detail=?, ssh_status=?,
+                   last_info=COALESCE(?, last_info), last_check_at=?, updated_at=? WHERE name=?""",
+            (status, drift_detail, "offline" if status == "offline" else "online", last_info, now, now, name),
+        )
+
+
+def update_host_connectivity(name: str, online: bool, info: Optional[str] = None):
+    now = int(time.time())
+    status = "online" if online else "offline"
+    with get_conn() as conn:
+        conn.execute(
+            """UPDATE hosts SET ssh_status=?, last_info=COALESCE(?, last_info),
+                   health_status=CASE WHEN health_status='drift' THEN 'drift' ELSE ? END,
+                   drift_detail=CASE WHEN health_status='drift' THEN drift_detail ELSE ? END,
+                   last_check_at=?, updated_at=? WHERE name=?""",
+            (status, info, status, "" if online else "SSH 不可达", now, now, name),
+        )
 
 
 def update_host_last_info(name: str, info: str):
-    update_host_health(name, "online", "", info)
+    update_host_connectivity(name, True, info)
 
 
 def batch_import_hosts_csv(csv_text: str, overwrite: bool = True) -> Dict[str, Any]:
@@ -1049,9 +1086,11 @@ def export_config_state() -> Dict[str, Any]:
     }
 
 
-def create_snapshot(label: str, created_by: str, summary: str = "") -> int:
+def create_snapshot(label: str, created_by: str, summary: str = "", *, targets: Optional[Dict[str, Any]] = None) -> int:
     now = int(time.time())
     state = export_config_state()
+    if targets is not None:
+        state["targets"] = targets
     pcount = len(state["policies"])
     with get_conn() as conn:
         cur = conn.execute(
@@ -1412,111 +1451,66 @@ def cleanup_old_records(keep_tasks: int = 300, log_days: int = 30):
         )
 
 
-def get_active_blocked_entries(host_name: Optional[str] = None, host_env: Optional[str] = None) -> List[Dict[str, Any]]:
-    """Return unexpired block_history rows applicable to host_name/host_env,
-    excluding entries flushed by a newer successful apply/reconcile/remove on that host.
+def _active_blocks_by_host(hosts: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
+    """Only a confirmed table creation/removal invalidates earlier temporary blocks.
+
+    Task IDs distinguish concurrent block jobs even within the same second. Reloading
+    the existing table preserves its named sets. Do not infer resets from task success.
     """
-    now = int(time.time())
-
-    def _target_matches(tgt: str) -> bool:
-        tgt = (tgt or "all").strip()
-        if host_name is None or tgt == "all":
-            return True
-        if host_env and tgt == f"env:{host_env}":
-            return True
-        return host_name in {x.strip() for x in tgt.split(",") if x.strip()}
-
+    result: Dict[str, List[Dict[str, Any]]] = {h["name"]: [] for h in hosts}
+    if not hosts:
+        return result
     with get_conn() as conn:
         rows = conn.execute(
             """
             SELECT b.* FROM block_history b
-            LEFT JOIN tasks t ON b.task_id = t.id
-            WHERE b.expires_at > ? AND (t.status IS NULL OR t.status = 'success')
+            LEFT JOIN tasks t ON b.task_id=t.id
+            WHERE b.expires_at > ? AND (t.status IS NULL OR t.status='success')
             ORDER BY b.id DESC
             """,
-            (now,),
+            (int(time.time()),),
         ).fetchall()
-        reload_tasks = conn.execute(
-            """
-            SELECT target, COALESCE(finished_at, created_at) AS ts FROM tasks
-            WHERE action IN ('apply', 'reconcile', 'remove') AND status = 'success'
-            ORDER BY id DESC LIMIT 100
-            """
-        ).fetchall()
+        if not rows:
+            return result
+        resets = {r["name"]: r["block_reset_task_id"] for r in conn.execute(
+            "SELECT name, block_reset_task_id FROM hosts WHERE block_reset_task_id>0"
+        )}
+    for row in rows:
+        entry = dict(row)
+        target = (row["target"] or "all").strip()
+        names = {x.strip() for x in target.split(",")}
+        for h in hosts:
+            name = h["name"]
+            if target != "all" and target != f"env:{h['env_code']}" and name not in names:
+                continue
+            if name in resets and (row["task_id"] or 0) <= resets[name]:
+                continue
+            result[name].append(entry)
+    return result
 
-    last_flush_ts = 0
+
+def get_active_blocked_entries(host_name: Optional[str] = None, host_env: Optional[str] = None) -> List[Dict[str, Any]]:
     if host_name is not None:
-        for rt in reload_tasks:
-            if _target_matches(rt["target"]):
-                last_flush_ts = max(last_flush_ts, int(rt["ts"] or 0))
+        return _active_blocks_by_host([{"name": host_name, "env_code": host_env}])[host_name]
+    by_host = _active_blocks_by_host(list_hosts())
+    entries = {row["id"]: row for rows in by_host.values() for row in rows}
+    return [entries[k] for k in sorted(entries, reverse=True)]
 
-    out = []
-    for r in rows:
-        d = dict(r)
-        if not _target_matches(d.get("target") or "all"):
-            continue
-        if last_flush_ts and int(d.get("created_at") or 0) <= last_flush_ts:
-            continue
-        out.append(d)
-    return out
+
+def get_block_expirations_by_host(hosts: List[Dict[str, Any]]) -> Dict[str, Dict[str, int]]:
+    result = {}
+    for name, entries in _active_blocks_by_host(hosts).items():
+        expires: Dict[str, int] = {}
+        for row in entries:
+            ip = row["ip"].strip()
+            if ip:
+                expires[ip] = max(expires.get(ip, 0), row["expires_at"])
+        result[name] = expires
+    return result
 
 
 def get_active_blocked_ips_by_host(hosts: List[Dict[str, Any]]) -> Dict[str, List[str]]:
-    """Batch version of get_active_blocked_entries returning active (unexpired & unflushed)
-    blocked IPs keyed by host name in a single DB connection.
-    """
-    if not hosts:
-        return {}
-    now = int(time.time())
-    with get_conn() as conn:
-        rows = conn.execute(
-            """
-            SELECT b.ip, b.target, b.created_at FROM block_history b
-            LEFT JOIN tasks t ON b.task_id = t.id
-            WHERE b.expires_at > ? AND (t.status IS NULL OR t.status = 'success')
-            ORDER BY b.id DESC
-            """,
-            (now,),
-        ).fetchall()
-        if not rows:
-            return {h["name"]: [] for h in hosts}
-        reload_tasks = conn.execute(
-            """
-            SELECT target, COALESCE(finished_at, created_at) AS ts FROM tasks
-            WHERE action IN ('apply', 'reconcile', 'remove') AND status = 'success'
-            ORDER BY id DESC LIMIT 100
-            """
-        ).fetchall()
-
-    def _matches(tgt: str, hname: str, henv: str) -> bool:
-        tgt = (tgt or "all").strip()
-        if tgt == "all":
-            return True
-        if henv and tgt == f"env:{henv}":
-            return True
-        return hname in {x.strip() for x in tgt.split(",") if x.strip()}
-
-    result: Dict[str, List[str]] = {}
-    for h in hosts:
-        hname = h["name"]
-        henv = h.get("env_code") or ""
-        last_flush_ts = 0
-        for rt in reload_tasks:
-            if _matches(rt["target"], hname, henv):
-                last_flush_ts = max(last_flush_ts, int(rt["ts"] or 0))
-        ips = []
-        seen = set()
-        for r in rows:
-            if not _matches(r["target"], hname, henv):
-                continue
-            if last_flush_ts and int(r["created_at"] or 0) <= last_flush_ts:
-                continue
-            ip_s = (r["ip"] or "").strip()
-            if ip_s and ip_s not in seen:
-                seen.add(ip_s)
-                ips.append(ip_s)
-        result[hname] = ips
-    return result
+    return {name: list(ips) for name, ips in get_block_expirations_by_host(hosts).items()}
 
 
 def list_tasks(limit: int = 50) -> List[Dict[str, Any]]:
@@ -1574,29 +1568,38 @@ def list_block_history(limit: int = 50) -> List[Dict[str, Any]]:
     return [dict(r) for r in rows]
 
 
-def get_offline_readiness() -> Dict[str, Any]:
+def get_offline_readiness(hosts: Dict[str, Dict[str, Any]], *, restricted: bool) -> Dict[str, Any]:
+    # Host counters must come from the same scoped snapshot. Stopping the console
+    # affects every job, so the two process-wide activity counts remain global.
+    total_hosts = len(hosts)
+    online_hosts = sum(h["ssh_status"] == "online" for h in hosts.values())
+    pending_hosts = sum(h["needs_apply"] for h in hosts.values())
     with get_conn() as conn:
         running_tasks = conn.execute("SELECT COUNT(*) FROM tasks WHERE status = 'running'").fetchone()[0]
         pending_changes = conn.execute("SELECT COUNT(*) FROM change_requests WHERE status IN ('pending', 'approved')").fetchone()[0]
-        total_hosts = conn.execute("SELECT COUNT(*) FROM hosts").fetchone()[0]
-        online_hosts = conn.execute("SELECT COUNT(*) FROM hosts WHERE health_status = 'online'").fetchone()[0]
         last_apply = conn.execute(
             "SELECT id, target, status, finished_at FROM tasks WHERE action IN ('apply', 'reconcile') ORDER BY id DESC LIMIT 1"
         ).fetchone()
     warnings: List[str] = []
+    if restricted:
+        warnings.append("主机统计仅覆盖授权环境，无法确认全局同步状态。请由具备全环境权限的账号核对后再下线。")
     if running_tasks > 0:
         warnings.append(f"当前仍有 {running_tasks} 个任务正在执行，请等待完成后再下线！")
     if pending_changes > 0:
         warnings.append(f"仍有 {pending_changes} 张待审批/待下发变更单尚未执行。")
     if total_hosts == 0:
-        warnings.append("尚未纳管任何服务器。")
+        warnings.append("当前范围内尚未纳管任何服务器。")
+    if pending_hosts:
+        warnings.append(f"当前仍有 {pending_hosts} 台服务器的策略变更尚未下发到主机，建议先完成下发再下线！")
     return {
-        "safe_to_stop": running_tasks == 0,
+        "safe_to_stop": not warnings,
+        "restricted": restricted,
+        "pending_hosts": pending_hosts,
         "running_tasks": running_tasks,
         "pending_changes": pending_changes,
         "total_hosts": total_hosts,
         "online_hosts": online_hosts,
-        "last_apply": dict(last_apply) if last_apply else None,
+        "last_apply": dict(last_apply) if last_apply and not restricted else None,
         "warnings": warnings,
     }
 

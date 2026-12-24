@@ -302,6 +302,13 @@
   when: not (fw_check_only | default(false) | bool)
 
 - name: 输出下发哈希标记
+  vars:
+    applied_sha: "{{ fw_applied_sha.stdout.split()[0] if fw_applied_sha.rc == 0 and fw_applied_sha.stdout else '' }}"
+    conflicts: "{{ fw_conflict_svcs.stdout | default('') | trim }}"
+    load_status: >-
+      {{ 'skipped' if not (fw_needs_load | bool)
+         else ('created' if fw_table_check.rc != 0 else 'reloaded') }}
   ansible.builtin.debug:
-    msg: "__FW_APPLIED__:{{ inventory_hostname }}:{{ (fw_applied_sha.stdout.split()[0] if fw_applied_sha.rc == 0 and fw_applied_sha.stdout else '') }}{{ (':CONFLICT=' ~ (fw_conflict_svcs.stdout | trim)) if (fw_conflict_svcs.stdout | default('') | trim | length > 0) else '' }}"
+    msg: >-
+      __FW_APPLIED__:{{ inventory_hostname }}:{{ applied_sha }}{{ ':CONFLICT=' ~ conflicts if conflicts else '' }}:LOAD={{ load_status }}
   when: not (fw_check_only | default(false) | bool)

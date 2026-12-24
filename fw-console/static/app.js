@@ -234,21 +234,23 @@ function formatHostListLabel(hostNames, prefix = '待同步主机') {
 
 function _hasGlobalEnvScope() {
   const envs = state.user && state.user.allowed_envs;
-  return !envs || !envs.length || envs.includes('*');
+  return Array.isArray(envs) && envs.includes('*');
+}
+
+function allHostsTarget() {
+  return _hasGlobalEnvScope() ? 'all' : state.hosts.map((h) => h.name).join(',');
 }
 
 function applyPendingHosts(hostNames, prefix = '待同步主机') {
   const uniq = Array.from(new Set(hostNames || [])).filter(Boolean);
   if (!uniq.length) return toast('当前所有目标主机均已同步，无需下发');
-  const target = (_hasGlobalEnvScope() && state.hosts.length > 0 && uniq.length === state.hosts.length) ? 'all' : uniq.join(',');
-  confirmApply(target, formatHostListLabel(uniq, prefix));
+  confirmApply(uniq.join(','), formatHostListLabel(uniq, prefix));
 }
 
 function checkPendingHosts(hostNames) {
   const uniq = Array.from(new Set(hostNames || [])).filter(Boolean);
   if (!uniq.length) return toast('当前没有待同步主机');
-  const target = (_hasGlobalEnvScope() && state.hosts.length > 0 && uniq.length === state.hosts.length) ? 'all' : uniq.join(',');
-  runTask('check', target);
+  runTask('check', uniq.join(','));
 }
 
 function applyAllPendingHosts() {
@@ -393,20 +395,21 @@ async function checkOfflineAndExport() {
   try {
     const st = await api('/api/offline/status');
     const lines = [
-      `纳管服务器：${st.total_hosts} 台（在线 ${st.online_hosts} 台）`,
+      `${st.restricted ? '授权环境' : '全局'}纳管服务器：${st.total_hosts} 台（在线 ${st.online_hosts} 台）`,
       `策略待下发服务器：${st.pending_hosts ?? 0} 台`,
-      `正在执行任务：${st.running_tasks} 个`,
-      `未执行变更单：${st.pending_changes} 张`,
+      `全局正在执行任务：${st.running_tasks} 个`,
+      `全局未执行变更单：${st.pending_changes} 张`,
     ];
     if (st.warnings && st.warnings.length) {
       lines.push('', '⚠️ 注意：', ...st.warnings.map((w) => `- ${w}`));
-    } else {
+    } else if (st.safe_to_stop && !st.restricted) {
       lines.push('', '✅ 当前没有运行中的任务且策略全部已同步，可以安全下线控制台（docker compose down）。');
     }
+    if (state.user?.role !== 'admin') return alert(lines.join('\n'));
     lines.push('', '是否立即下载数据库一致性备份文件（.db）？', '提醒：同时请单独保管好 .env 文件里的加密密钥。');
     if (confirm(lines.join('\n'))) {
       window.location.href = '/api/backup/export';
-      toast('已开始下载备份文件，完成后即可安全执行 docker compose down');
+      toast(st.safe_to_stop ? '已请求下载备份文件，完成后可下线控制台' : '已请求下载备份文件，下线前请先处理检查提示');
     }
   } catch (e) {
     toast(e.message);
@@ -441,11 +444,10 @@ function updateScopedButtons() {
   const sel = getSelectedHostNames();
   const envScoped = state.activeEnvFilter === 'all' ? state.hosts : state.hosts.filter((h) => h.env_code === state.activeEnvFilter);
   const pendingInScope = envScoped.filter((h) => h.needs_apply);
+  const visibleCount = state.hostSyncFilter === 'pending' ? pendingInScope.length : envScoped.length;
   const scopeLabel = sel.length
     ? `选中 (${sel.length})`
-    : (state.activeEnvFilter === 'all'
-      ? `全部 (${state.hosts.length})`
-      : `当前环境 (${envScoped.length})`);
+    : `${state.hostSyncFilter === 'pending' ? '待同步' : (state.activeEnvFilter === 'all' ? '全部' : '当前环境')} (${visibleCount})`;
   const dBtn = document.getElementById('btn-scoped-discover');
   const pBtn = document.getElementById('btn-scoped-probe');
   const cBtn = document.getElementById('btn-scoped-check');
@@ -469,7 +471,11 @@ function toggleAllHosts(checked) {
 function currentHostTarget() {
   const sel = getSelectedHostNames();
   if (sel.length) return sel.join(',');
-  return state.activeEnvFilter === 'all' ? 'all' : `env:${state.activeEnvFilter}`;
+  if (state.hostSyncFilter === 'pending') {
+    return state.hosts.filter((h) => h.needs_apply && (state.activeEnvFilter === 'all' || h.env_code === state.activeEnvFilter))
+      .map((h) => h.name).join(',');
+  }
+  return state.activeEnvFilter === 'all' ? allHostsTarget() : `env:${state.activeEnvFilter}`;
 }
 function runScopedTask(action) { runTask(action, currentHostTarget()); }
 
@@ -522,7 +528,7 @@ function renderHosts() {
         <td><strong>${esc(h.name)}</strong>${h.notes ? `<div class="muted">${esc(h.notes)}</div>` : ''}</td>
         <td>${envBadge(h.env_code)}</td>
         <td><code>${esc(h.ip)}:${h.ssh_port}</code></td>
-        <td><span class="badge badge-${hs}">${HEALTH_LABELS[hs] || hs}</span>${h.drift_detail ? `<div class="muted">${esc(h.drift_detail)}</div>` : ''}</td>
+        <td><span class="badge badge-${hs}">${HEALTH_LABELS[hs] || hs}</span>${hs === 'drift' && h.ssh_status === 'offline' ? ' <span class="badge badge-offline">SSH 不可达</span>' : ''}${h.drift_detail ? `<div class="muted">${esc(h.drift_detail)}</div>` : ''}</td>
         <td>
           <span class="badge badge-${esc(syncSt)}" style="cursor:pointer;" onclick="openHostPreview('${escJs(h.name)}')" title="点击查看此主机策略同步详情">${SYNC_LABELS[syncSt] || esc(syncSt)}</span>
           ${h.sync_diff_summary && syncSt !== 'synced' ? `<div class="muted">${esc(h.sync_diff_summary)}</div>` : ''}
@@ -1376,12 +1382,11 @@ function searchTopoNode() {
 function openChangeModal() {
   const sel = document.getElementById('change-target');
   const pend = (state.syncSummary && state.syncSummary.pending_host_names) || state.hosts.filter((h) => h.needs_apply).map((h) => h.name);
-  const allPendingGlobal = _hasGlobalEnvScope() && state.hosts.length > 0 && pend.length === state.hosts.length;
-  const pendOpt = pend.length && !allPendingGlobal
+  const pendOpt = pend.length
     ? `<option value="${esc(pend.join(','))}">⏳ 仅待同步服务器 (${pend.length} 台)</option>`
     : '';
-  const allLabel = allPendingGlobal ? `全部服务器（全部 ${pend.length} 台待同步）` : '全部服务器';
-  sel.innerHTML = pendOpt + `<option value="all">${allLabel}</option>` + state.envs.map((e) => `<option value="env:${esc(e.code)}">环境：${esc(e.name)}</option>`).join('');
+  const allLabel = _hasGlobalEnvScope() ? '全部服务器' : '全部授权服务器';
+  sel.innerHTML = pendOpt + `<option value="${esc(allHostsTarget())}">${allLabel}</option>` + state.envs.map((e) => `<option value="env:${esc(e.code)}">环境：${esc(e.name)}</option>`).join('');
   document.getElementById('change-modal').classList.remove('hidden');
 }
 async function createManualSnapshot() {
@@ -1471,7 +1476,7 @@ async function fillMyIp() {
 function setBlockHours(h) { document.getElementById('block-hours').value = h; }
 function renderBlockPage() {
   const sel = document.getElementById('block-target');
-  sel.innerHTML = `<option value="all">全部服务器</option>` + state.envs.map((e) => `<option value="env:${esc(e.code)}">环境：${esc(e.name)}</option>`).join('') + state.hosts.map((h) => `<option value="${esc(h.name)}">单机：${esc(h.name)}</option>`).join('');
+  sel.innerHTML = `<option value="${esc(allHostsTarget())}">${_hasGlobalEnvScope() ? '全部服务器' : '全部授权服务器'}</option>` + state.envs.map((e) => `<option value="env:${esc(e.code)}">环境：${esc(e.name)}</option>`).join('') + state.hosts.map((h) => `<option value="${esc(h.name)}">单机：${esc(h.name)}</option>`).join('');
   const tbody = document.getElementById('block-tbody');
   const empty = document.getElementById('block-empty');
   if (!state.blockHistory.length) { tbody.innerHTML = ''; empty.classList.remove('hidden'); return; }
@@ -1907,17 +1912,21 @@ function _collectTargetActiveBlocks(target) {
   const ips = new Set();
   matched.forEach((hn) => {
     const hs = state.hostSync && state.hostSync[hn];
-    ((hs && hs.active_block_ips) || []).forEach((ip) => ips.add(ip));
+    ((hs && hs.active_block_ips) || []).forEach((ip) => {
+      const expiry = hs.block_expires_at?.[ip];
+      if (expiry == null || expiry * 1000 > Date.now()) ips.add(ip);
+    });
   });
   return Array.from(ips).sort();
 }
 
 function confirmApply(target, displayLabel = '') {
+  if (!target) return toast('当前范围内没有可下发的主机');
   const mgmt = state.zones.find((z) => z.name === 'mgmt_net');
   const label = displayLabel || target;
   const activeBlocks = _collectTargetActiveBlocks(target);
   const blockWarn = activeBlocks.length
-    ? `\n\n⚠️ 提醒：目标主机当前有 ${activeBlocks.length} 个未过期的临时应急封 IP（${activeBlocks.slice(0, 5).join(', ')}${activeBlocks.length > 5 ? ' 等' : ''}），下发重载规则表后将被清空；如需长期封禁请转为显式 DENY 策略。`
+    ? `\n\n⚠️ 目标主机有 ${activeBlocks.length} 个未过期的临时封禁记录（${activeBlocks.slice(0, 5).join(', ')}${activeBlocks.length > 5 ? ' 等' : ''}）。重载原表会保留临时集合，删表重建后需核对封禁。长期封禁请使用显式 DENY 策略。`
     : '';
   if (!confirm(`确定向【${label}】下发规则吗？\n当前 mgmt_net: ${mgmt ? mgmt.cidrs.join(', ') : '(空)'}\n失败将自动 180 秒回滚。${blockWarn}`)) return;
   runTask('apply', target);
@@ -1927,7 +1936,8 @@ function confirmRemove(target) {
   if (!confirm(`确定从【${target}】一键撤回 fw_managed 防火墙规则表吗？\n\n将停用开机加载服务并删除 /etc/nftables.d/fw_managed.nft，不会影响原 firewalld / ufw / Docker / K8s。`)) return;
   runTask('remove', target);
 }
-async function runTask(action, target = 'all', params = {}) {
+async function runTask(action, target = allHostsTarget(), params = {}) {
+  if (!target) return toast('当前范围内没有可执行任务的主机');
   try { const { task_id } = await api('/api/tasks/run', { method: 'POST', body: JSON.stringify({ action, target, params }) }); openLogDrawer(task_id); await loadAll(); } catch (e) { toast(e.message); }
 }
 async function stopTask(taskId) {

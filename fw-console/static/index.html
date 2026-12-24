@@ -107,7 +107,7 @@
               <div class="muted" id="offline-status-text">规则已固化在各服务器 <code>fw-managed.service</code> 中，下线本控制台不影响现场防护；下次需要调整时再启动即可。</div>
             </div>
             <div class="settings-controls">
-              <button class="btn btn-default btn-sm" onclick="runTask('audit', 'all')">🔎 恢复上线只读巡检</button>
+              <button class="btn btn-default btn-sm" onclick="runTask('audit', allHostsTarget())">🔎 恢复上线只读巡检</button>
               <button class="btn btn-default btn-sm" onclick="checkOfflineAndExport()">📦 安全下线检查 & 导出备份</button>
             </div>
           </div>
@@ -301,8 +301,8 @@
           </div>
           <div class="header-actions">
             <button class="btn btn-default" onclick="analyzeAndShow()">🧪 冲突与冗余检测</button>
-            <button class="btn btn-default write-action" onclick="runTask('audit', 'all')">📈 采集命中计数</button>
-            <button class="btn btn-default write-action" onclick="runTask('check', 'all')">📋 预览 Diff</button>
+            <button class="btn btn-default write-action" onclick="runTask('audit', allHostsTarget())">📈 采集命中计数</button>
+            <button class="btn btn-default write-action" onclick="runTask('check', allHostsTarget())">📋 预览 Diff</button>
             <button class="btn btn-danger write-action" id="btn-policies-apply-pending" onclick="applyAllPendingHosts()">🚀 下发待同步主机</button>
             <button class="btn btn-primary write-action" onclick="openPolicyModal()">+ 新增策略</button>
           </div>
@@ -503,8 +503,8 @@
             <p class="page-desc">实时查看 Ansible 执行日志，配置每日自动纠偏重载</p>
           </div>
           <div class="header-actions">
-            <button class="btn btn-default" onclick="runTask('audit', 'all')">🔎 全量审计</button>
-            <button class="btn btn-default" onclick="runTask('reconcile', 'all')">🔄 立即纠偏重载</button>
+            <button class="btn btn-default" onclick="runTask('audit', allHostsTarget())">🔎 全量审计</button>
+            <button class="btn btn-default" onclick="runTask('reconcile', allHostsTarget())">🔄 立即纠偏重载</button>
           </div>
         </div>
         <div class="card">
@@ -939,6 +939,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=20261223p"></script>
+  <script src="/static/app.js?v=20261224a"></script>
 </body>
 </html>
