@@ -254,16 +254,32 @@ class TestFirewallConsoleCore(unittest.TestCase):
             app_mod.api_reorder_policies(app_mod.ReorderReq(ordered_ids=[1, 2]), user=test_op)
         self.assertEqual(ctx2.exception.status_code, 403)
 
-    def test_blocklist_cleared_after_reconcile_in_trace(self):
+    def test_blocklist_survives_reload_but_not_table_recreation(self):
         tid = db.create_task("block_ip", "all", {"block_ip": "192.168.100.8", "block_hours": 1})
         db.finish_task(tid, "success", "ok")
         db.add_block_history("192.168.100.8", 1, "all", "temp-block", tid)
         self.assertEqual(runner.trace_packet("192.168.100.8", "10.10.1.21", "tcp", 22)["verdict"], "DENY")
 
-        # After a newer reconcile succeeds, @blocklist is flushed so mgmt_net SSH is allowed again
+        # A successful task is not evidence that named sets were removed.
         rtid = db.create_task("reconcile", "all", {})
+        plan = runner.compile_firewall_plan()
+        runner._extract_applied_sha(
+            f'__FW_APPLIED__:prod-db-01:{"a"*64}:LOAD=reloaded', plan, rtid,
+        )
         db.finish_task(rtid, "success", "ok")
+        self.assertEqual(runner.trace_packet("192.168.100.8", "10.10.1.21", "tcp", 22)["verdict"], "DENY")
+
+        # Only the hosts that actually recreated/removed their table lose the old block.
+        tid2 = db.create_task("apply", "all", {})
+        runner._extract_applied_sha(f'__FW_APPLIED__:prod-db-01:{"b"*64}:LOAD=created', plan, tid2)
+        db.finish_task(tid2, "failed", "partial batch")
         self.assertEqual(runner.trace_packet("192.168.100.8", "10.10.1.21", "tcp", 22)["verdict"], "ALLOW")
+        sync = runner.compute_sync_status()["hosts"]
+        self.assertEqual(sync["prod-db-01"]["active_block_ips"], [])
+        self.assertEqual(sync["test-app-01"]["active_block_ips"], ["192.168.100.8"])
+        tid3 = db.create_task("remove", "test-app-01", {})
+        runner._extract_removed_hosts("__FW_REMOVED__:test-app-01", plan, tid3)
+        self.assertEqual(runner.compute_sync_status()["hosts"]["test-app-01"]["active_block_ips"], [])
 
     def test_start_task_action_playbook_defined_for_all_actions(self):
         with patch.object(runner.threading, "Thread") as mock_thread:
@@ -273,6 +289,658 @@ class TestFirewallConsoleCore(unittest.TestCase):
             self.assertEqual(mock_thread.call_count, 7)
             with self.assertRaises(ValueError):
                 runner.start_task("invalid_action", target="all")
+
+    def test_policy_and_host_sync_lifecycle(self):
+        # Clear seeded policies and add one bidirectional policy (prod-web-01 <-> prod-db-01)
+        for p in db.list_policies():
+            db.delete_policy(p["id"])
+        pid = db.upsert_policy({
+            "priority": 10, "action": "allow", "name": "web-db-bi",
+            "direction": "bidirectional", "src_type": "host", "src_value": "prod-web-01",
+            "dst_type": "host", "dst_value": "prod-db-01",
+            "proto": "tcp", "ports": [3306], "enabled": True,
+        })
+
+        # 1. Initially all 3 hosts are never_applied; bidirectional policy covers prod-web-01 & prod-db-01
+        sync0 = runner.compute_sync_status()
+        self.assertEqual(sync0["summary"]["pending_hosts_count"], 3)
+        self.assertEqual(sync0["summary"]["never_applied_hosts"], 3)
+        ps0 = sync0["policies"][str(pid)]
+        self.assertEqual(ps0["status"], "not_applied")
+        self.assertEqual(ps0["total_targets"], 2)
+        self.assertEqual(set(ps0["all_target_hosts"]), {"prod-web-01", "prod-db-01"})
+        self.assertEqual(set(ps0["pending_hosts"]), {"prod-web-01", "prod-db-01"})
+
+        # 2. Simulate partial apply: prod-db-01 and test-app-01 succeed, prod-web-01 fails/skipped
+        plan1 = runner.compile_firewall_plan()
+        sha_a = "a" * 64
+        sha_b = "b" * 64
+        out_partial = (
+            f'ok: [prod-db-01] => {{"msg": "__FW_APPLIED__:prod-db-01:{sha_a}"}}\n'
+            f'ok: [test-app-01] => {{"msg": "__FW_APPLIED__:test-app-01:{sha_b}"}}\n'
+        )
+        applied = runner._extract_applied_sha(out_partial, plan=plan1, task_id=42)
+        self.assertEqual(applied, ["prod-db-01", "test-app-01"])
+
+        sync1 = runner.compute_sync_status()
+        self.assertEqual(sync1["hosts"]["prod-db-01"]["sync_status"], "synced")
+        self.assertEqual(sync1["hosts"]["prod-db-01"]["applied_task_id"], 42)
+        self.assertEqual(sync1["hosts"]["test-app-01"]["sync_status"], "synced")
+        self.assertEqual(sync1["hosts"]["prod-web-01"]["sync_status"], "never_applied")
+        ps1 = sync1["policies"][str(pid)]
+        self.assertEqual(ps1["status"], "partial")
+        self.assertEqual(ps1["synced_count"], 1)
+        self.assertEqual(ps1["not_applied_count"], 1)
+        self.assertEqual(ps1["pending_hosts"], ["prod-web-01"])
+
+        # 3. Complete apply on prod-web-01 -> all 3 hosts synced!
+        runner._extract_applied_sha(
+            f'ok: [prod-web-01] => {{"msg": "__FW_APPLIED__:prod-web-01:{"c" * 64}"}}\n',
+            plan=plan1,
+            task_id=43,
+        )
+        sync2 = runner.compute_sync_status()
+        self.assertEqual(sync2["summary"]["pending_hosts_count"], 0)
+        self.assertEqual(sync2["policies"][str(pid)]["status"], "synced")
+        self.assertEqual(sync2["policies"][str(pid)]["synced_count"], 2)
+
+        # 4. Edit policy ports -> prod-web-01 & prod-db-01 turn outdated; unrelated test-app-01 stays synced!
+        db.upsert_policy({
+            "priority": 10, "action": "allow", "name": "web-db-bi",
+            "direction": "bidirectional", "src_type": "host", "src_value": "prod-web-01",
+            "dst_type": "host", "dst_value": "prod-db-01",
+            "proto": "tcp", "ports": [3306, 5432], "enabled": True,
+        }, policy_id=pid)
+        sync3 = runner.compute_sync_status()
+        self.assertEqual(sync3["hosts"]["test-app-01"]["sync_status"], "synced")
+        self.assertEqual(sync3["hosts"]["prod-db-01"]["sync_status"], "outdated")
+        self.assertEqual(len(sync3["hosts"]["prod-db-01"]["diff"]["modified"]), 1)
+        self.assertEqual(sync3["policies"][str(pid)]["status"], "outdated")
+        self.assertEqual(set(sync3["policies"][str(pid)]["pending_hosts"]), {"prod-web-01", "prod-db-01"})
+
+        # 5. Disable policy -> hosts still have it live so policy reports pending_disable
+        db.upsert_policy({
+            "priority": 10, "action": "allow", "name": "web-db-bi",
+            "direction": "bidirectional", "src_type": "host", "src_value": "prod-web-01",
+            "dst_type": "host", "dst_value": "prod-db-01",
+            "proto": "tcp", "ports": [3306, 5432], "enabled": False,
+        }, policy_id=pid)
+        sync4 = runner.compute_sync_status()
+        self.assertEqual(sync4["policies"][str(pid)]["status"], "pending_disable")
+        self.assertEqual(sync4["policies"][str(pid)]["stale_count"], 2)
+        self.assertEqual(len(sync4["hosts"]["prod-db-01"]["diff"]["removed"]), 1)
+
+        # 6. Remove firewall on prod-db-01 clears its applied state; drift on test-app-01 flags drift
+        runner._extract_removed_hosts('ok: [prod-db-01] => {"msg": "__FW_REMOVED__:prod-db-01"}\n')
+        db.update_host_health("test-app-01", "drift", "手工篡改")
+        sync5 = runner.compute_sync_status()
+        self.assertEqual(sync5["hosts"]["prod-db-01"]["sync_status"], "never_applied")
+        self.assertIsNone(sync5["hosts"]["prod-db-01"]["applied_at"])
+        self.assertEqual(sync5["hosts"]["test-app-01"]["sync_status"], "drift")
+
+    def test_sync_apis_rbac_and_offline_warning(self):
+        admin_user = {"username": "admin", "role": "admin", "allowed_envs": ["*"]}
+        test_op = {"username": "op_test", "role": "operator", "allowed_envs": ["test"]}
+
+        # Legacy host with applied_cfg_sha but no applied_plan_sha -> unknown_baseline
+        db.update_host_applied_sha("test-app-01", "d" * 64)
+        sync_test = app_mod.api_sync_status(user=test_op)
+        self.assertEqual(list(sync_test["hosts"].keys()), ["test-app-01"])
+        self.assertEqual(sync_test["hosts"]["test-app-01"]["sync_status"], "unknown_baseline")
+
+        # Enriched /api/hosts, /api/policies, /api/dashboard, /api/offline/status
+        hosts_resp = app_mod.api_list_hosts(user=admin_user)
+        self.assertEqual(len(hosts_resp["items"]), 3)
+        self.assertTrue(all("sync_status" in h and "needs_apply" in h for h in hosts_resp["items"]))
+
+        pols_resp = app_mod.api_list_policies(user=admin_user)
+        self.assertIn("baseline_ssh", pols_resp)
+        self.assertTrue(all("deploy_status" in p for p in pols_resp["items"]))
+
+        dash = app_mod.api_dashboard(user=admin_user)
+        self.assertEqual(dash["kpi"]["pending_hosts"], 3)
+        self.assertEqual(len(dash["pending_list"]), 3)
+
+        offline = app_mod.api_offline_status(user=admin_user)
+        self.assertEqual(offline["pending_hosts"], 3)
+        self.assertTrue(any("尚未下发" in w for w in offline["warnings"]))
+
+    def test_drift_apply_auto_force_reload_and_limit_file(self):
+        import io
+        import json
+        from unittest import mock
+
+        # 1. Long host list uses --limit @file instead of huge argv
+        with tempfile.TemporaryDirectory() as td:
+            cmd = ["ansible-playbook", "playbooks/apply.yml"]
+            many_hosts = ",".join(f"web-{i:02d}" for i in range(1, 13))
+            runner._append_limit_args(cmd, many_hosts, Path(td))
+            self.assertEqual(cmd[-2], "--limit")
+            self.assertTrue(cmd[-1].startswith("@"))
+            limit_path = Path(cmd[-1][1:])
+            self.assertTrue(limit_path.exists())
+            self.assertEqual(len(limit_path.read_text(encoding="utf-8").splitlines()), 12)
+
+        # 2. Applying to a drifted host automatically injects fw_force_reload=true
+        db.update_host_health("prod-db-01", "drift", "fw_managed 表缺少 input 链")
+        tid = db.create_task("apply", "prod-db-01", "tester")
+        captured_cmds = []
+
+        class _FakeProc:
+            def __init__(self, out_text: str):
+                self.stdout = io.StringIO(out_text)
+                self.pid = 99999
+
+            def wait(self):
+                return 0
+
+        def _fake_popen(cmd, **kwargs):
+            captured_cmds.append(list(cmd))
+            sha = "e" * 64
+            return _FakeProc(f'ok: [prod-db-01] => {{"msg": "__FW_APPLIED__:prod-db-01:{sha}"}}\n')
+
+        with mock.patch.object(runner.subprocess, "Popen", side_effect=_fake_popen):
+            runner._execute_task(tid, "apply", "prod-db-01", {})
+
+        self.assertEqual(len(captured_cmds), 1)
+        cmd = captured_cmds[0]
+        self.assertIn("-e", cmd)
+        ev = json.loads(cmd[cmd.index("-e") + 1])
+        self.assertTrue(ev.get("fw_force_reload"))
+        task_row = db.get_task(tid)
+        self.assertEqual(task_row["status"], "success")
+        self.assertIn("fw_force_reload=true", task_row["output"])
+        # Host is now cleanly synced after forced reload
+        sync_after = runner.compute_sync_status()
+        self.assertEqual(sync_after["hosts"]["prod-db-01"]["sync_status"], "synced")
+
+        # 3. Fallback path without plan meta clears stale applied_plan_sha instead of leaving mismatch
+        runner._extract_applied_sha(
+            f'ok: [prod-db-01] => {{"msg": "__FW_APPLIED__:prod-db-01:{"f" * 64}"}}\n',
+            plan=None,
+            task_id=99,
+        )
+        h_db = [h for h in db.list_hosts() if h["name"] == "prod-db-01"][0]
+        self.assertEqual(h_db["applied_plan_sha"], "")
+        self.assertEqual(h_db["applied_cfg_sha"], "f" * 64)
+
+    def test_sync_edge_cases_and_cache_invalidation(self):
+        import engine as eng_mod
+
+        for p in db.list_policies():
+            db.delete_policy(p["id"])
+
+        # Policy targeting all prod hosts (prod-web-01, prod-db-01)
+        pid_prod = db.upsert_policy({
+            "priority": 10, "action": "allow", "name": "prod-only-svc",
+            "direction": "oneway", "src_type": "zone", "src_value": "mgmt_net",
+            "dst_type": "env", "dst_value": "prod",
+            "proto": "tcp", "ports": [8080], "enabled": True,
+        })
+        # Truly orphan policy (nonexistent tag)
+        pid_orphan = db.upsert_policy({
+            "priority": 20, "action": "allow", "name": "orphan-pol",
+            "direction": "oneway", "src_type": "zone", "src_value": "mgmt_net",
+            "dst_type": "tag", "dst_value": "nonexistent_tag",
+            "proto": "tcp", "ports": [9090], "enabled": True,
+        })
+
+        # 1. Drift host with NO applied_plan_sha must NOT produce bogus base_changed diffs
+        db.update_host_health("prod-web-01", "drift", "检测到 firewalld 正在运行")
+        sync_drift = runner.compute_sync_status()
+        hs_web = sync_drift["hosts"]["prod-web-01"]
+        self.assertEqual(hs_web["sync_status"], "drift")
+        self.assertEqual(hs_web["diff"]["base_changed"], [])
+        self.assertEqual(hs_web["rule_statuses"]["__ssh_baseline__"], "drift")
+        db.update_host_health("prod-web-01", "online", "")
+
+        # 2. All target hosts are legacy unknown_baseline -> policy status must be unknown_baseline (not not_applied)
+        db.update_host_applied_sha("prod-web-01", "1" * 64)
+        db.update_host_applied_sha("prod-db-01", "2" * 64)
+        sync_unk = runner.compute_sync_status()
+        self.assertEqual(sync_unk["policies"][str(pid_prod)]["status"], "unknown_baseline")
+        self.assertEqual(sync_unk["policies"][str(pid_prod)]["unknown_baseline_count"], 2)
+
+        # 3. RBAC out_of_scope vs true orphan for test-only operator
+        sync_test = runner.compute_sync_status(allowed_envs=["test"])
+        self.assertEqual(sync_test["policies"][str(pid_prod)]["status"], "out_of_scope")
+        self.assertEqual(sync_test["policies"][str(pid_orphan)]["status"], "orphan")
+
+        # 4. Scope narrowing -> pending_remove (stale_count) and clearing after re-apply
+        plan_full = runner.compile_firewall_plan()
+        runner._extract_applied_sha(
+            f'ok: [prod-web-01] => {{"msg": "__FW_APPLIED__:prod-web-01:{"a" * 64}"}}\n'
+            f'ok: [prod-db-01] => {{"msg": "__FW_APPLIED__:prod-db-01:{"b" * 64}"}}\n',
+            plan=plan_full,
+            task_id=50,
+        )
+        self.assertEqual(runner.compute_sync_status()["policies"][str(pid_prod)]["status"], "synced")
+
+        # Narrow dst from env:prod to host:prod-db-01
+        db.upsert_policy({
+            "priority": 10, "action": "allow", "name": "prod-only-svc",
+            "direction": "oneway", "src_type": "zone", "src_value": "mgmt_net",
+            "dst_type": "host", "dst_value": "prod-db-01",
+            "proto": "tcp", "ports": [8080], "enabled": True,
+        }, policy_id=pid_prod)
+        sync_narrow = runner.compute_sync_status()
+        ps_narrow = sync_narrow["policies"][str(pid_prod)]
+        self.assertEqual(ps_narrow["stale_count"], 1)
+        self.assertEqual(ps_narrow["pending_hosts"], ["prod-web-01"])
+        stale_entry = [e for e in ps_narrow["hosts"] if e["name"] == "prod-web-01"][0]
+        self.assertEqual(stale_entry["status"], "pending_remove")
+
+        # Re-apply prod-web-01 -> stale cleared, policy back to synced
+        plan_narrow = runner.compile_firewall_plan()
+        runner._extract_applied_sha(
+            f'ok: [prod-web-01] => {{"msg": "__FW_APPLIED__:prod-web-01:{"c" * 64}"}}\n',
+            plan=plan_narrow,
+            task_id=51,
+        )
+        self.assertEqual(runner.compute_sync_status()["policies"][str(pid_prod)]["status"], "synced")
+
+        # 5. Editing host IP resets applied sync baseline immediately
+        db_host = [h for h in db.list_hosts() if h["name"] == "prod-db-01"][0]
+        db.upsert_host({
+            "name": db_host["name"],
+            "ip": "10.0.1.99",
+            "ssh_port": db_host["ssh_port"],
+            "ssh_user": db_host["ssh_user"],
+            "auth_type": db_host["auth_type"],
+            "env_code": db_host["env_code"],
+            "tags": db_host["tags"],
+            "notes": db_host["notes"],
+        }, host_id=db_host["id"])
+        sync_ip = runner.compute_sync_status()
+        self.assertEqual(sync_ip["hosts"]["prod-db-01"]["sync_status"], "never_applied")
+
+        # 6. Plan & sync cache hit without DB writes, invalidate immediately upon write
+        eng_mod.invalidate_plan_cache()
+        seq_before = db.get_write_seq()
+        s1 = runner.compute_sync_status()
+        self.assertEqual(len(eng_mod._PLAN_CACHE), 1)
+        self.assertEqual(len(eng_mod._SYNC_CACHE), 1)
+        s2 = runner.compute_sync_status()
+        self.assertEqual(s1, s2)
+        self.assertEqual(db.get_write_seq(), seq_before)
+        db.set_settings({"fw_default_policy": "drop"})
+        self.assertGreater(db.get_write_seq(), seq_before)
+        s3 = runner.compute_sync_status()
+        self.assertEqual(s3["hosts"]["prod-web-01"]["sync_status"], "outdated")
+        self.assertEqual(s3["hosts"]["prod-web-01"]["rule_statuses"]["__intra_env__"], "added")
+
+    def test_conflict_preserved_and_active_block_notice(self):
+        import io
+        from unittest import mock
+
+        # 1. __FW_APPLIED__ with :CONFLICT=firewalld preserves drift health while recording applied_plan_sha
+        plan = runner.compile_firewall_plan()
+        out_conflict = f'ok: [prod-db-01] => {{"msg": "__FW_APPLIED__:prod-db-01:{"a" * 64}:CONFLICT=firewalld"}}\n'
+        applied = runner._extract_applied_sha(out_conflict, plan=plan, task_id=71)
+        self.assertEqual(applied, ["prod-db-01"])
+        h_row = [h for h in db.list_hosts() if h["name"] == "prod-db-01"][0]
+        self.assertEqual(h_row["applied_plan_sha"], plan["host_desired_meta"]["prod-db-01"]["desired_plan_sha"])
+        self.assertEqual(h_row["health_status"], "drift")
+        self.assertIn("firewalld", h_row["drift_detail"])
+        self.assertEqual(runner.compute_sync_status()["hosts"]["prod-db-01"]["sync_status"], "drift")
+
+        # 2. Active temporary block IP is exposed in sync status and reported when apply reloads table
+        btid = db.create_task("block_ip", "prod-db-01", {"block_ip": "203.0.113.55", "block_hours": 2})
+        db.finish_task(btid, "success", "ok")
+        db.add_block_history("203.0.113.55", 2, "prod-db-01", "brute-force", btid)
+
+        sync_blk = runner.compute_sync_status()
+        self.assertIn("203.0.113.55", sync_blk["hosts"]["prod-db-01"]["active_block_ips"])
+        self.assertEqual(sync_blk["hosts"]["test-app-01"]["active_block_ips"], [])
+
+        tid = db.create_task("apply", "prod-db-01", "tester")
+
+        class _FakeProc:
+            def __init__(self, out_text: str):
+                self.stdout = io.StringIO(out_text)
+                self.pid = 88888
+
+            def wait(self):
+                return 0
+
+        with mock.patch.object(
+            runner.subprocess,
+            "Popen",
+            return_value=_FakeProc(f'ok: [prod-db-01] => {{"msg": "__FW_APPLIED__:prod-db-01:{"b" * 64}"}}\n'),
+        ):
+            runner._execute_task(tid, "apply", "prod-db-01", {})
+
+        task_row = db.get_task(tid)
+        self.assertEqual(task_row["status"], "success")
+        self.assertIn("203.0.113.55", task_row["output"])
+        self.assertIn("临时应急封 IP", task_row["output"])
+        # Without conflict marker, drift is now cleanly cleared
+        self.assertEqual(runner.compute_sync_status()["hosts"]["prod-db-01"]["sync_status"], "synced")
+
+    def test_wal_cache_and_rbac_dashboard_policies_scoping(self):
+        import sqlite3
+        import engine as eng_mod
+
+        for p in db.list_policies():
+            db.delete_policy(p["id"])
+        pid_prod = db.upsert_policy({
+            "priority": 10, "action": "deny", "name": "prod-only-deny",
+            "direction": "oneway", "src_type": "any", "src_value": "",
+            "dst_type": "env", "dst_value": "prod",
+            "proto": "tcp", "ports": [3306], "enabled": True,
+        })
+        pid_test = db.upsert_policy({
+            "priority": 20, "action": "allow", "name": "test-only-allow",
+            "direction": "oneway", "src_type": "zone", "src_value": "mgmt_net",
+            "dst_type": "env", "dst_value": "test",
+            "proto": "tcp", "ports": [8000], "enabled": True,
+        })
+
+        # Add drop logs for prod vs test and pending changes for prod vs test
+        db.add_drop_logs([
+            {"host_name": "prod-db-01", "src_ip": "1.1.1.1", "dst_ip": "10.10.1.21", "dst_port": 3306, "proto": "tcp", "reason": "drop", "log_hash": "h1"},
+            {"host_name": "prod-web-01", "src_ip": "1.1.1.2", "dst_ip": "10.10.1.11", "dst_port": 80, "proto": "tcp", "reason": "drop", "log_hash": "h2"},
+            {"host_name": "test-app-01", "src_ip": "2.2.2.2", "dst_ip": "10.30.1.11", "dst_port": 8000, "proto": "tcp", "reason": "drop", "log_hash": "h3"},
+        ])
+        db.create_change_request("prod-cr", "", "env:prod", "admin", {})
+        db.create_change_request("test-cr", "", "env:test", "op_test", {})
+
+        test_op = {"username": "op_test", "role": "operator", "allowed_envs": ["test"]}
+        admin_user = {"username": "admin", "role": "admin", "allowed_envs": ["*"]}
+
+        # /api/policies hides out_of_scope prod policy for test-only operator
+        pols_test = app_mod.api_list_policies(user=test_op)
+        pol_ids_test = [p["id"] for p in pols_test["items"]]
+        self.assertIn(pid_test, pol_ids_test)
+        self.assertNotIn(pid_prod, pol_ids_test)
+
+        # /api/dashboard scopes drops, policies, and pending_changes to test env
+        dash_test = app_mod.api_dashboard(user=test_op)
+        dash_admin = app_mod.api_dashboard(user=admin_user)
+        self.assertEqual(dash_test["kpi"]["drops_24h"], 1)
+        self.assertEqual(dash_admin["kpi"]["drops_24h"], 3)
+        self.assertEqual(dash_test["kpi"]["total_policies"], 1)
+        self.assertEqual(dash_test["kpi"]["deny_policies"], 0)
+        self.assertEqual(dash_admin["kpi"]["total_policies"], 2)
+        self.assertEqual(dash_test["kpi"]["pending_changes"], 1)
+        self.assertEqual(dash_admin["kpi"]["pending_changes"], 2)
+
+        # Simulate another worker process mutating SQLite directly (bypassing db.get_write_seq())
+        eng_mod.invalidate_plan_cache()
+        plan_before = runner.compile_firewall_plan()
+        self.assertEqual(plan_before["default_policy"], "accept")
+        seq_before = db.get_write_seq()
+
+        ext_conn = sqlite3.connect(str(db.DB_PATH))
+        try:
+            ext_conn.execute("UPDATE settings SET value='drop' WHERE key='fw_default_policy'")
+            ext_conn.commit()
+        finally:
+            ext_conn.close()
+
+        self.assertEqual(db.get_write_seq(), seq_before)
+        plan_after = runner.compile_firewall_plan()
+        self.assertEqual(plan_after["default_policy"], "drop")
+
+    def test_direct_and_approved_actions_bind_to_authorized_hosts(self):
+        from fastapi import Response
+        from secrets import token_urlsafe
+
+        password = token_urlsafe()
+        db.create_user("op_test", "test", password, "operator", ["test"])
+        op = app_mod.login(app_mod.LoginReq(username="op_test", password=password), Response())
+        self.assertEqual(op["allowed_envs"], ["test"])
+        admin = {"username": "admin", "role": "admin", "allowed_envs": ["*"]}
+        for invalid in ("all", "env:prod", "test-app-01,prod-db-01", "missing", "test-app-01,", ""):
+            with self.subTest(invalid=invalid), patch.object(runner, "start_task") as start:
+                for action in ("check", "apply", "reconcile"):
+                    with self.assertRaises(HTTPException) as err:
+                        app_mod.api_run_task(app_mod.RunTaskReq(action=action, target=invalid), user=op)
+                    self.assertIn(err.exception.status_code, (400, 403))
+                with self.assertRaises(HTTPException):
+                    app_mod.api_create_change(app_mod.ChangeReq(title="bad", target=invalid), user=op)
+                start.assert_not_called()
+
+        with patch.object(runner, "start_task", return_value=70) as start:
+            app_mod.api_run_task(app_mod.RunTaskReq(action="apply", target="test-app-01"), user=op)
+            self.assertEqual(list(start.call_args.kwargs["expected_targets"]), ["test-app-01"])
+            db.set_settings({"require_approval_prod": "true"})
+            cr = app_mod.api_create_change(app_mod.ChangeReq(title="allowed", target="env:test"), user=op)
+            app_mod.api_approve_change(cr["id"], app_mod.ReviewReq(), user=admin)
+            app_mod.api_apply_change(cr["id"], user=admin)
+            self.assertEqual(list(start.call_args.kwargs["expected_targets"]), ["test-app-01"])
+            self.assertEqual(start.call_count, 2)
+
+        cr = app_mod.api_create_change(app_mod.ChangeReq(title="frozen", target="env:test"), user=op)
+        app_mod.api_approve_change(cr["id"], app_mod.ReviewReq(), user=admin)
+        db.upsert_host({"name": "new-host", "ip": "192.0.2.1", "env_code": "test"})
+        with patch.object(runner, "start_task") as start, self.assertRaises(HTTPException) as err:
+            app_mod.api_apply_change(cr["id"], user=admin)
+        self.assertEqual(err.exception.status_code, 409)
+        start.assert_not_called()
+
+    def test_reserved_inventory_name_cannot_expand_a_single_host_to_all(self):
+        with self.assertRaisesRegex(ValueError, "保留字"):
+            db.upsert_host({"name": "all", "ip": "192.0.2.11"})
+        # Old databases can have this ambiguous name. Require a rename even for admins.
+        with db.get_conn() as conn:
+            conn.execute("UPDATE hosts SET name='all' WHERE name='test-app-01'")
+        admin = {"username": "admin", "role": "admin", "allowed_envs": ["*"]}
+        with patch.object(runner, "start_task") as start, self.assertRaises(HTTPException) as err:
+            app_mod.api_run_task(app_mod.RunTaskReq(action="apply", target="all"), user=admin)
+        self.assertEqual(err.exception.status_code, 400)
+        start.assert_not_called()
+
+    def test_restricted_topology_job_keeps_peers_in_scope(self):
+        import io
+
+        op = {"username": "tester", "role": "operator", "allowed_envs": ["test"]}
+        req = app_mod.RunTaskReq(action="probe_topo", target="test-app-01", params={"allowed_envs": ["*"]})
+        with patch.object(runner.threading, "Thread") as thread:
+            app_mod.api_run_task(req, user=op)
+        with patch.object(runner.subprocess, "Popen") as proc:
+            proc.return_value.wait.return_value = 0
+            proc.return_value.stdout = io.StringIO("")
+            runner._execute_task(*thread.call_args.kwargs["args"])
+        cmd = proc.call_args.args[0]
+        extra = json.loads(cmd[cmd.index("-e") + 1])
+        self.assertEqual([h["name"] for h in extra["probe_targets"]], ["test-app-01"])
+
+    def test_production_approval_is_optional_and_honors_both_scopes(self):
+        db.create_user("op_prod", "prod", "test-password", "operator", ["prod"])
+        op = db.get_user_by_username("op_prod")
+        admin = {"username": "admin", "role": "admin", "allowed_envs": ["*"]}
+        restricted_admin = {**admin, "allowed_envs": ["test"]}
+        req = app_mod.RunTaskReq(action="apply", target="prod-web-01")
+        with patch.object(runner, "start_task", return_value=72) as start:
+            self.assertEqual(app_mod.api_run_task(req, user=op)["task_id"], 72)
+            db.set_settings({"require_approval_prod": "true"})
+            with self.assertRaises(HTTPException) as err:
+                app_mod.api_run_task(req, user=op)
+            self.assertEqual(err.exception.status_code, 403)
+            cr = app_mod.api_create_change(app_mod.ChangeReq(title="prod", target=req.target), user=op)
+            with self.assertRaises(HTTPException):
+                app_mod.api_approve_change(cr["id"], app_mod.ReviewReq(), user=restricted_admin)
+            app_mod.api_approve_change(cr["id"], app_mod.ReviewReq(), user=admin)
+            with self.assertRaises(HTTPException):
+                app_mod.api_apply_change(cr["id"], user=restricted_admin)
+            self.assertEqual(app_mod.api_apply_change(cr["id"], user=admin)["task_id"], 72)
+            self.assertEqual(list(start.call_args.kwargs["expected_targets"]), ["prod-web-01"])
+            self.assertEqual(start.call_count, 2)
+
+    def test_authorized_inventory_and_queued_host_change(self):
+        import shutil
+        import subprocess
+
+        op = {"username": "tester", "role": "operator", "allowed_envs": ["test"]}
+        targets = app_mod._authorized_targets(op, "test-app-01")
+        workdir = runner._build_runtime_dir("test-app-01", expected_targets=targets)
+        try:
+            inventory = (workdir / "inventory/hosts.ini").read_text()
+            self.assertNotIn("prod-", inventory)
+            self.assertIn("test-app-01", inventory)
+            if shutil.which("ansible-playbook"):
+                # No --limit: even the whole inventory must be scoped.
+                output = subprocess.check_output(
+                    ["ansible-playbook", "playbooks/apply.yml", "--list-hosts"], cwd=workdir, text=True,
+                )
+                self.assertIn("test-app-01", output)
+                self.assertNotIn("prod-", output)
+        finally:
+            shutil.rmtree(workdir)
+        host = next(h for h in db.list_hosts() if h["name"] == "test-app-01")
+        db.upsert_host({**host, "env_code": "prod"}, host_id=host["id"])
+        task = db.create_task("apply", host["name"], {})
+        with patch.object(runner.subprocess, "Popen") as proc:
+            runner._execute_task(task, "apply", host["name"], {}, targets)
+            proc.assert_not_called()
+        self.assertEqual(db.get_task(task)["status"], "failed")
+
+    def test_discovery_and_topology_preserve_drift_until_verified(self):
+        host = "prod-db-01"
+        sha = "f" * 64
+        runner._extract_applied_sha(f"__FW_APPLIED__:{host}:{sha}", runner.compile_firewall_plan(), 32)
+
+        def audit(table_rc):
+            data = dict(host=host, cfg_sha=sha, table_rc=table_rc, table_lines=["chain input {"])
+            runner._extract_audit_data("__FW_AUDIT_B64__:" + base64.b64encode(json.dumps(data).encode()).decode())
+
+        audit(1)
+        runner._extract_discover_summary(f"fatal: [{host}]: UNREACHABLE")
+        sync = runner.compute_sync_status()["hosts"][host]
+        self.assertEqual(sync["ssh_status"], "offline")
+        self.assertEqual(sync["sync_status"], "drift")
+        runner._extract_discover_summary(json.dumps({"msg": [host + " Ubuntu 24.04", "nft: nftables"]}))
+        data = dict(host=host, listening=[22])
+        runner._extract_probe_data("__FW_PROBE_B64__:" + base64.b64encode(json.dumps(data).encode()).decode())
+        sync = runner.compute_sync_status()["hosts"][host]
+        self.assertEqual(sync["ssh_status"], "online")
+        self.assertEqual(sync["sync_status"], "drift")
+        self.assertTrue(sync["needs_apply"])
+        self.assertIn("外部删除", sync["diff_summary"])
+        audit(0)
+        self.assertEqual(runner.compute_sync_status()["hosts"][host]["sync_status"], "synced")
+
+    def test_old_results_cannot_mark_a_replaced_endpoint_synced_or_removed(self):
+        host = next(h for h in db.list_hosts() if h["name"] == "test-app-01")
+        plan = runner.compile_firewall_plan()
+        marker = f'__FW_APPLIED__:test-app-01:{"a"*64}:LOAD=created'
+        db.upsert_host({**host, "ip": "192.0.2.99"}, host_id=host["id"])
+        self.assertEqual(runner._extract_applied_sha(marker, plan, 77), [])
+        self.assertEqual(runner.compute_sync_status()["hosts"][host["name"]]["sync_status"], "never_applied")
+        # A -> B -> A, including changes less than one second apart.
+        db.upsert_host(host, host_id=host["id"])
+        self.assertEqual(runner._extract_applied_sha(marker, plan, 77), [])
+        self.assertEqual(runner._extract_applied_sha(marker, runner.compile_firewall_plan(), 78), [host["name"]])
+        self.assertEqual(runner._extract_removed_hosts("__FW_REMOVED__:test-app-01", plan, 79), [])
+        self.assertEqual(db.get_host(host["id"])["applied_task_id"], 78)
+        self.assertEqual(runner._extract_applied_sha(marker, plan, 80), [])
+        self.assertEqual(db.get_host(host["id"])["applied_task_id"], 78)
+        db.delete_host(host["id"])
+        new_id = db.upsert_host(host)
+        self.assertEqual(runner._extract_applied_sha(marker, plan, 81), [])
+        self.assertIsNone(db.get_host(new_id)["applied_task_id"])
+
+    def test_disabled_policies_and_offline_readiness_are_scoped(self):
+        for p in db.list_policies():
+            db.delete_policy(p["id"])
+        op = {"username": "tester", "role": "operator", "allowed_envs": ["test"]}
+        admin = {"username": "admin", "role": "admin", "allowed_envs": ["*"]}
+        p = dict(priority=10, name="prod-only", action="deny", direction="oneway", src_type="any",
+                 src_value="", dst_type="env", dst_value="prod", proto="tcp", ports=[80], enabled=True)
+        pid = db.upsert_policy(p)
+        plan = runner.compile_firewall_plan()
+        for h in ("prod-web-01", "test-app-01"):
+            runner._extract_applied_sha(f'__FW_APPLIED__:{h}:{"a"*64}', plan, 10)
+        db.upsert_policy({**p, "enabled": False}, policy_id=pid)
+        db.upsert_policy({**p, "enabled": False, "name": "test-only", "dst_type": "tag", "dst_value": "web"})
+        db.upsert_policy({**p, "enabled": False, "name": "prod-host", "dst_type": "host", "dst_value": "prod-db-01"})
+        self.assertEqual([p["name"] for p in app_mod.api_list_policies(user=op)["items"]], ["test-only"])
+        self.assertNotIn(str(pid), app_mod.api_sync_status(user=op)["policies"])
+        self.assertEqual(app_mod.api_dashboard(user=op)["kpi"]["total_policies"], 1)
+        self.assertEqual(app_mod.api_sync_status(user=admin)["policies"][str(pid)]["status"], "pending_disable")
+        scoped = app_mod.api_offline_status(user=op)
+        self.assertEqual((scoped["total_hosts"], scoped["online_hosts"], scoped["pending_hosts"]), (1, 1, 0))
+        self.assertTrue(scoped["warnings"])
+        self.assertFalse(scoped["safe_to_stop"])
+        global_state = app_mod.api_offline_status(user=admin)
+        self.assertEqual((global_state["total_hosts"], global_state["pending_hosts"]), (3, 2))
+        self.assertFalse(global_state["safe_to_stop"])
+        for host in db.list_hosts():
+            runner._extract_applied_sha(f'__FW_APPLIED__:{host["name"]}:{"b"*64}', runner.compile_firewall_plan(), 11)
+        self.assertTrue(app_mod.api_offline_status(user=admin)["safe_to_stop"])
+
+    def test_sync_cache_expires_without_db_writes(self):
+        host = "test-app-01"
+        now = int(time.time())
+        with patch("time.time", return_value=now):
+            for ip, hours in (("192.0.2.7", 1), ("2001:db8::7", 2)):
+                tid = db.create_task("block_ip", host, {})
+                db.finish_task(tid, "success")
+                db.add_block_history(ip, hours, host, "", tid)
+            seq = db.get_write_seq()
+            self.assertEqual(len(runner.compute_sync_status()["hosts"][host]["active_block_ips"]), 2)
+        with patch("time.time", return_value=now + 3600):
+            self.assertEqual(runner.compute_sync_status()["hosts"][host]["active_block_ips"], ["2001:db8::7"])
+        with patch("time.time", return_value=now + 7200):
+            self.assertEqual(runner.compute_sync_status()["hosts"][host]["active_block_ips"], [])
+        self.assertEqual(seq, db.get_write_seq())
+
+    def test_batch_logs_only_observed_loads_and_skips_changed_endpoints(self):
+        import io
+        from unittest.mock import Mock
+
+        tid = db.create_task("block_ip", "all", {})
+        db.finish_task(tid, "success")
+        db.add_block_history("192.0.2.7", 1, "all", "test", tid)
+        task = db.create_task("apply", "all", {})
+
+        def run_batch(*args, **kwargs):
+            host = next(h for h in db.list_hosts() if h["name"] == "prod-web-01")
+            db.upsert_host({**host, "ip": "192.0.2.5"}, host_id=host["id"])
+            proc = Mock()
+            proc.wait.return_value = 0
+            proc.stdout = io.StringIO(
+                f'__FW_APPLIED__:test-app-01:{"a"*64}:LOAD=skipped\n'
+                f'__FW_APPLIED__:prod-db-01:{"b"*64}:CONFLICT=ufw:LOAD=created\n'
+                f'__FW_APPLIED__:prod-web-01:{"c"*64}:LOAD=reloaded\n'
+            )
+            return proc
+
+        with patch.object(runner.subprocess, "Popen", side_effect=run_batch):
+            runner._execute_task(task, "apply", "all", {})
+        sync = runner.compute_sync_status()["hosts"]
+        self.assertEqual(sync["test-app-01"]["active_block_ips"], ["192.0.2.7"])
+        self.assertEqual(sync["prod-db-01"]["active_block_ips"], [])
+        self.assertEqual(sync["prod-db-01"]["sync_status"], "drift")
+        self.assertEqual(sync["prod-web-01"]["sync_status"], "never_applied")
+        row = db.get_task(task)
+        self.assertEqual(row["status"], "failed")
+        self.assertIn("跳过旧结果：prod-web-01", row["output"])
+        self.assertIn("规则未重载", row["output"])
+        self.assertIn("已新建规则表", row["output"])
+        self.assertNotIn("已清空", row["output"])
+
+    def test_ansible_tasks_yaml_and_runtime_dir(self):
+        import shutil
+        import yaml
+
+        # Verify Ansible role tasks YAML parses cleanly after edits
+        tasks_file = Path(__file__).resolve().parents[2] / "ansible-firewall" / "roles" / "firewall" / "tasks" / "main.yml"
+        parsed_tasks = yaml.safe_load(tasks_file.read_text(encoding="utf-8"))
+        self.assertIsInstance(parsed_tasks, list)
+        self.assertTrue(any("CONFLICT=" in str(t) for t in parsed_tasks))
+
+        # Verify _build_runtime_dir generates valid YAML group_vars and host_vars
+        workdir = runner._build_runtime_dir(target="all")
+        try:
+            gv = yaml.safe_load((workdir / "playbooks" / "group_vars" / "all.yml").read_text(encoding="utf-8"))
+            self.assertIn("fw_zones", gv)
+            self.assertIn("mgmt_net", gv["fw_zones"])
+            hv = yaml.safe_load((workdir / "playbooks" / "host_vars" / "prod-db-01.yml").read_text(encoding="utf-8"))
+            self.assertIn("fw_host_rules", hv)
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
 
 
 if __name__ == "__main__":

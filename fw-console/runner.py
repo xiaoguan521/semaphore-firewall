@@ -75,6 +75,7 @@ from engine import (  # noqa: F401
     _to_cidr,
     analyze_policies,
     compile_firewall_plan,
+    compute_sync_status,
     trace_packet,
 )
 
@@ -109,7 +110,23 @@ def _resolve_target_host_names(target: str, hosts: List[Dict[str, Any]]) -> Set[
     return {h["name"] for h in hosts if h["name"] in wanted}
 
 
-def _build_runtime_dir(target: str = "all") -> Path:
+def _build_runtime_dir(
+    target: str = "all", plan: Optional[Dict[str, Any]] = None,
+    expected_targets: Optional[Dict[str, Any]] = None,
+) -> Path:
+    if plan is None:
+        plan = compile_firewall_plan()
+    hosts = db.list_hosts(include_secret=True)
+    scoped_hosts = _resolve_target_host_names(target, hosts)
+    # Limit the actual inventory as well as --limit. Group names and host names
+    # can overlap in Ansible, and unselected hosts must never be reachable.
+    hosts = [h for h in hosts if h["name"] in scoped_hosts]
+    endpoints = {h["name"]: db.host_endpoint(h) for h in hosts}
+    if not endpoints or (expected_targets is not None and endpoints != expected_targets):
+        raise ValueError("目标主机清单或连接信息已变化，请刷新后重新执行")
+    if any(plan["host_desired_meta"].get(name, {}).get("endpoint") != ep for name, ep in endpoints.items()):
+        raise ValueError("编译期间目标主机发生变化，请刷新后重新执行")
+
     workdir = Path(tempfile.mkdtemp(prefix="fw-run-"))
     os.chmod(workdir, 0o700)
 
@@ -122,8 +139,6 @@ def _build_runtime_dir(target: str = "all") -> Path:
     keys_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(keys_dir, 0o700)
 
-    hosts = db.list_hosts(include_secret=True)
-    scoped_hosts = _resolve_target_host_names(target, hosts)
     settings = db.get_all_settings()
     strict_hk = settings.get("ssh_host_key_checking", "false").lower() == "true"
     ssh_args = (
@@ -145,7 +160,6 @@ def _build_runtime_dir(target: str = "all") -> Path:
         encoding="utf-8",
     )
 
-    plan = compile_firewall_plan()
     global_ssh_port = plan["global_ssh_port"]
 
     gv_dir = workdir / "playbooks" / "group_vars"
@@ -177,9 +191,8 @@ def _build_runtime_dir(target: str = "all") -> Path:
 
     for h in hosts:
         hname = h["name"]
-        in_scope = hname in scoped_hosts
         parts = [hname, f"ansible_host={h['ip']}", f"ansible_port={h['ssh_port']}", f"ansible_user={h['ssh_user']}"]
-        if in_scope and h["auth_type"] == "ssh_key" and h.get("secret"):
+        if h["auth_type"] == "ssh_key" and h.get("secret"):
             key_file = keys_dir / f"{hname}.key"
             kc = h["secret"].replace("\r\n", "\n")
             if not kc.endswith("\n"):
@@ -201,7 +214,7 @@ def _build_runtime_dir(target: str = "all") -> Path:
             for r in plan["per_host_rules"].get(hname, [])
         ]
         hv: Dict[str, Any] = {"fw_host_rules": clean_rules}
-        if in_scope and h["auth_type"] == "password" and h.get("secret"):
+        if h["auth_type"] == "password" and h.get("secret"):
             hv["ansible_password"] = h["secret"]
             hv["ansible_become_password"] = h["secret"]
         if int(h["ssh_port"]) != global_ssh_port:
@@ -216,15 +229,12 @@ def _build_runtime_dir(target: str = "all") -> Path:
         ini_sections.append(f"[{gname}]\n" + "\n".join(members))
     (inv_dir / "hosts.ini").write_text("\n\n".join(ini_sections) + "\n", encoding="utf-8")
 
-    default_policy = (settings.get("fw_default_policy", "accept") or "accept").lower()
-    if default_policy not in ("accept", "drop"):
-        default_policy = "accept"
     all_vars = {
         "fw_zones": plan["fw_zones"],
         "fw_ssh_port": global_ssh_port,
         "fw_rollback_seconds": int(settings.get("fw_rollback_seconds", "180")),
-        "fw_log_drops": settings.get("fw_log_drops", "true").lower() == "true",
-        "fw_default_policy": default_policy,
+        "fw_log_drops": plan["log_drops"],
+        "fw_default_policy": plan["default_policy"],
         "fw_baseline_rules": [
             {"name": "ssh-from-mgmt", "action": "allow", "proto": "tcp", "ports": ["{{ fw_ssh_port | default(22) }}"], "sources": ["mgmt_net"]}
         ],
@@ -242,9 +252,9 @@ def _extract_discover_summary(output: str):
             nft_m = re.search(r'"nft:\s*([^"]+)"', output[m.end():m.end() + 500])
             if nft_m:
                 info += f" | {nft_m.group(1)}"
-            db.update_host_health(hname, "online", "", info[:220])
+            db.update_host_connectivity(hname, True, info[:220])
         elif f"fatal: [{hname}]: UNREACHABLE" in output:
-            db.update_host_health(hname, "offline", "SSH 不可达")
+            db.update_host_connectivity(hname, False)
 
 
 def _extract_structured_payloads(output: str, b64_tag: str, legacy_tag: str) -> List[Dict[str, Any]]:
@@ -374,7 +384,7 @@ def _extract_probe_data(output: str):
             })
         lports = data.get("listening", [])
         if lports:
-            db.update_host_health(src, "online", "", f"监听端口: {', '.join(map(str, lports[:12]))}")
+            db.update_host_connectivity(src, True, f"监听端口: {', '.join(map(str, lports[:12]))}")
     if links:
         db.save_discovered_links(links)
     return len(links)
@@ -404,21 +414,80 @@ def stop_task(task_id: int) -> bool:
     return False
 
 
-def _extract_applied_sha(output: str):
-    for m in re.finditer(r'__FW_APPLIED__:([^:\s"\\]+):([0-9a-fA-F]{64})', output):
-        hname, sha = m.group(1), m.group(2)
-        db.update_host_applied_sha(hname, sha)
-        db.update_host_health(hname, "online", "")
+def _extract_applied_sha(
+    output: str, plan: Optional[Dict[str, Any]] = None, task_id: Optional[int] = None,
+    *, loads: Optional[Dict[str, str]] = None, stale: Optional[List[str]] = None,
+) -> List[str]:
+    applied_hosts: List[str] = []
+    meta_map = (plan or {}).get("host_desired_meta") or {}
+    pattern = (
+        r'__FW_APPLIED__:([A-Za-z0-9._-]+):([0-9a-fA-F]{64})'
+        r'(?::CONFLICT=([A-Za-z0-9_,/-]+))?(?::LOAD=(created|reloaded|skipped))?'
+    )
+    for m in re.finditer(pattern, output):
+        hname, sha, conflict_svcs, load = m.groups()
+        meta = meta_map.get(hname, {})
+        detail = ""
+        if conflict_svcs:
+            svcs_lbl = "/".join(s.strip() for s in conflict_svcs.split(",") if s.strip())
+            detail = f"检测到 {svcs_lbl} 正在运行，可能与 fw_managed 产生双重拦截冲突"
+        if (plan is not None and not meta.get("endpoint")) or not db.update_host_applied_state(
+            hname, sha, plan_sha=meta.get("desired_plan_sha", ""),
+            applied_policies=meta.get("applied_snapshot") or {}, task_id=task_id,
+            expected_endpoint=meta.get("endpoint"), drift_detail=detail, table_created=load == "created",
+        ):
+            if stale is not None:
+                stale.append(hname)
+            continue
+        if loads is not None:
+            loads[hname] = load or "unknown"
+        if hname not in applied_hosts:
+            applied_hosts.append(hname)
+    return applied_hosts
 
 
-def _extract_removed_hosts(output: str):
-    for m in re.finditer(r'__FW_REMOVED__:([^\s"\\]+)', output):
+def _extract_removed_hosts(
+    output: str, plan: Optional[Dict[str, Any]] = None, task_id: Optional[int] = None,
+    *, stale: Optional[List[str]] = None,
+) -> List[str]:
+    removed_hosts: List[str] = []
+    meta_map = (plan or {}).get("host_desired_meta") or {}
+    for m in re.finditer(r'__FW_REMOVED__:([A-Za-z0-9._-]+)', output):
         hname = m.group(1)
-        db.update_host_applied_sha(hname, "")
-        db.update_host_health(hname, "unknown", "已一键撤回 fw_managed 规则表")
+        endpoint = meta_map.get(hname, {}).get("endpoint")
+        if (plan is not None and not endpoint) or not db.update_host_applied_state(
+            hname, "", clear=True, task_id=task_id, expected_endpoint=endpoint,
+        ):
+            if stale is not None:
+                stale.append(hname)
+            continue
+        if hname not in removed_hosts:
+            removed_hosts.append(hname)
+    return removed_hosts
 
 
-def start_task(action: str, target: str = "all", params: Optional[Dict[str, Any]] = None, triggered_by: str = "manual") -> int:
+def _log_block_outcomes(task_id: int, loads: Dict[str, str], blocks: Dict[str, Dict[str, int]]):
+    now = time.time()
+    messages = {
+        "created": "原表不存在，已新建规则表，请核对并按需重新封禁",
+        "reloaded": "已重载原表，临时集合按原超时时间保留",
+        "skipped": "规则未重载，临时集合保持不变",
+        "unknown": "未收到重载状态，请核对主机实际封禁集合",
+    }
+    lines = []
+    for name, load in loads.items():
+        ips = [ip for ip, expires in blocks.get(name, {}).items() if expires > now]
+        if ips:
+            preview = ", ".join(ips[:8]) + (" 等" if len(ips) > 8 else "")
+            lines.append(f">>> {name} 下发前的临时应急封 IP ({preview})：{messages[load]}。")
+    if lines:
+        db.append_task_output(task_id, "\n".join(lines) + "\n")
+
+
+def start_task(
+    action: str, target: str = "all", params: Optional[Dict[str, Any]] = None, triggered_by: str = "manual",
+    *, expected_targets: Optional[Dict[str, Any]] = None, allowed_envs: Optional[List[str]] = None,
+) -> int:
     if action not in ACTION_PLAYBOOK:
         raise ValueError(f"Unsupported action: {action}")
     params = params or {}
@@ -441,7 +510,9 @@ def start_task(action: str, target: str = "all", params: Optional[Dict[str, Any]
             task_id=task_id,
         )
 
-    threading.Thread(target=_execute_task, args=(task_id, action, target, params), daemon=True).start()
+    threading.Thread(
+        target=_execute_task, args=(task_id, action, target, params, expected_targets, allowed_envs), daemon=True,
+    ).start()
     return task_id
 
 
@@ -474,7 +545,28 @@ def _summarize_task_output(action: str, output: str, rc: int, found_links: int =
     return f"执行失败 (exit {rc})"
 
 
-def _execute_task(task_id: int, action: str, target: str, params: Dict[str, Any]):
+def _append_limit_args(cmd: List[str], target: str, workdir: Path) -> None:
+    if not target or target == "all":
+        return
+    if target.startswith("env:"):
+        cmd.extend(["--limit", f"env_{_slug(target[4:])}"])
+        return
+    # Use Ansible @file pattern for long host lists to avoid OS argv length limits
+    if "," in target and (len(target) > 120 or target.count(",") >= 8):
+        hosts = [x.strip() for x in target.split(",") if x.strip()]
+        if hosts:
+            limit_file = workdir / "limit_hosts.txt"
+            limit_file.write_text("\n".join(hosts) + "\n", encoding="utf-8")
+            os.chmod(limit_file, 0o600)
+            cmd.extend(["--limit", f"@{limit_file}"])
+            return
+    cmd.extend(["--limit", target])
+
+
+def _execute_task(
+    task_id: int, action: str, target: str, params: Dict[str, Any],
+    expected_targets: Optional[Dict[str, Any]] = None, allowed_envs: Optional[List[str]] = None,
+):
     workdir: Optional[Path] = None
     full_output: List[str] = []
     try:
@@ -486,11 +578,10 @@ def _execute_task(task_id: int, action: str, target: str, params: Dict[str, Any]
 
         # Only serialize overlapping hosts for heavy write actions (apply/reconcile/remove).
         # Read-only tasks and emergency block_ip can run without waiting behind a long full apply.
-        lock_hosts = (
-            list(_resolve_target_host_names(target, all_hosts))
-            if action in WRITE_LOCKED_ACTIONS
-            else []
-        )
+        if expected_targets is None:
+            names = _resolve_target_host_names(target, all_hosts)
+            expected_targets = {h["name"]: db.host_endpoint(h) for h in all_hosts if h["name"] in names}
+        lock_hosts = list(expected_targets) if action in WRITE_LOCKED_ACTIONS else []
 
         with _acquire_host_locks(lock_hosts):
             with _PROCS_LOCK:
@@ -500,14 +591,27 @@ def _execute_task(task_id: int, action: str, target: str, params: Dict[str, Any]
                     db.finish_task(task_id, "failed", "手动停止")
                     return
 
-            workdir = _build_runtime_dir(target=target)
+            # Refresh host state under lock so drift detection sees latest health status
+            latest_hosts = db.list_hosts(include_secret=False)
+            target_hosts = [h for h in latest_hosts if h["name"] in expected_targets]
+            drifted_targets = [
+                h["name"] for h in target_hosts if h.get("health_status") == "drift"
+            ]
+            pre_apply_blocks = (
+                db.get_block_expirations_by_host(target_hosts)
+                if action in ("apply", "reconcile")
+                else {}
+            )
+
+            plan = compile_firewall_plan()
+            workdir = _build_runtime_dir(target=target, plan=plan, expected_targets=expected_targets)
             cmd = ["ansible-playbook", ACTION_PLAYBOOK[action]]
             if action in ("probe_topo", "discover", "check", "audit", "block_ip"):
                 cmd.extend(["-f", "10"])
-            if target and target != "all":
-                cmd.extend(["--limit", f"env_{_slug(target[4:])}" if target.startswith("env:") else target])
+            _append_limit_args(cmd, target, workdir)
 
             extra_vars: Dict[str, Any] = {}
+            auto_force_reload = False
             if action in ("apply", "reconcile", "remove"):
                 try:
                     serial_n = max(1, min(10, int(db.get_all_settings().get("fw_serial", "1"))))
@@ -516,13 +620,24 @@ def _execute_task(task_id: int, action: str, target: str, params: Dict[str, Any]
                 extra_vars["fw_serial"] = serial_n
             if action == "reconcile":
                 extra_vars["fw_force_reload"] = True
-            elif action == "apply" and params.get("fw_force_reload"):
-                extra_vars["fw_force_reload"] = True
+            elif action == "apply":
+                if params.get("fw_force_reload"):
+                    extra_vars["fw_force_reload"] = True
+                elif drifted_targets:
+                    # Drifted hosts may have tampered in-memory nftables even when disk config matches;
+                    # force reload so apply actually reconciles them instead of falsely clearing drift.
+                    extra_vars["fw_force_reload"] = True
+                    auto_force_reload = True
             elif action == "block_ip":
                 extra_vars["block_ip"] = str(params["block_ip"]).strip()
                 extra_vars["block_hours"] = int(params["block_hours"])
             elif action == "probe_topo":
-                extra_vars["probe_targets"] = [{"name": h["name"], "ip": h["ip"]} for h in all_hosts]
+                # A probe also contacts peers outside its Ansible inventory.
+                scope = set(allowed_envs or [])
+                extra_vars["probe_targets"] = [
+                    {"name": h["name"], "ip": h["ip"]} for h in latest_hosts
+                    if allowed_envs is None or "*" in scope or h["env_code"] in scope
+                ]
                 raw_ports = db.get_all_settings().get(
                     "probe_ports",
                     "22,80,443,3306,5432,6379,5672,8080,8443,9000,9092,9100,9200,6443,2379",
@@ -542,7 +657,11 @@ def _execute_task(task_id: int, action: str, target: str, params: Dict[str, Any]
             if extra_vars:
                 cmd.extend(["-e", json.dumps(extra_vars, ensure_ascii=False)])
 
-            header = f">>> 执行任务 #{task_id} [{action}] 目标: {target}\n>>> 命令: {' '.join(cmd)}\n\n"
+            header = f">>> 执行任务 #{task_id} [{action}] 目标: {target}\n>>> 命令: {' '.join(cmd)}\n"
+            if auto_force_reload:
+                preview = ", ".join(drifted_targets[:5]) + (" 等" if len(drifted_targets) > 5 else "")
+                header += f">>> 检测到漂移主机 ({preview})，已自动启用强制重载 (fw_force_reload=true)\n"
+            header += "\n"
             db.append_task_output(task_id, header)
             full_output.append(header)
 
@@ -582,18 +701,35 @@ def _execute_task(task_id: int, action: str, target: str, params: Dict[str, Any]
 
             text_out = "".join(full_output)
             found_links = 0
+            # Only accept completion markers for this run's inventory. A stopped or
+            # partially failed batch can still have completed earlier hosts.
+            stale: List[str] = []
+            if action in WRITE_LOCKED_ACTIONS:
+                plan["host_desired_meta"] = {n: plan["host_desired_meta"][n] for n in expected_targets}
+            if action in ("apply", "reconcile"):
+                loads: Dict[str, str] = {}
+                applied_hosts = _extract_applied_sha(text_out, plan, task_id, loads=loads, stale=stale)
+                if applied_hosts:
+                    db.append_task_output(
+                        task_id,
+                        f"\n>>> 已同步记录下发状态的主机 ({len(applied_hosts)} 台): {', '.join(applied_hosts)}\n",
+                    )
+                    _log_block_outcomes(task_id, loads, pre_apply_blocks)
+            elif action == "remove":
+                _extract_removed_hosts(text_out, plan, task_id, stale=stale)
+            if stale:
+                db.append_task_output(task_id, f"\n>>> 目标主机身份已变化，已跳过旧结果：{', '.join(stale)}。请重新核对并下发。\n")
             if was_stopped:
                 db.append_task_output(task_id, "\n>>> 任务已被手动停止\n")
                 db.finish_task(task_id, "failed", "手动停止")
+                return
+            if stale and rc == 0:
+                db.finish_task(task_id, "failed", "目标主机身份已变化，旧结果未写入")
                 return
             if action == "discover":
                 _extract_discover_summary(text_out)
             elif action == "audit":
                 _extract_audit_data(text_out)
-            elif action in ("apply", "reconcile"):
-                _extract_applied_sha(text_out)
-            elif action == "remove":
-                _extract_removed_hosts(text_out)
             elif action == "probe_topo":
                 found_links = _extract_probe_data(text_out)
                 db.append_task_output(task_id, f"\n>>> 自探测完成，共提取 {found_links} 条互通连接记录（请在控制台确认后一键转为策略）\n")

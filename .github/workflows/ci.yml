@@ -43,6 +43,7 @@ jobs:
         run: |
           python3 -m pip install --break-system-packages -r fw-console/requirements.txt
           python3 -m unittest fw-console/tests/test_core.py -v
+          node --test fw-console/tests/test_targets.js
 
       - name: Run check.yml on localhost across role combinations (with real nft -c -f)
         run: |
@@ -176,16 +177,31 @@ jobs:
           sudo nft list set inet fw_managed blocklist6 | grep -q "2001:db8::10"
           echo "OK: IPv4/IPv6 临时封禁集合生效"
 
-          # 3. 真实每日纠偏 fw_force_reload=true（删表后应自动重建，并清掉临时封禁）
+          # 3. 原表不变时跳过加载，强制重载也保留命名集合中的临时封禁。
+          for mode in skipped reloaded; do
+            reload=false
+            if [ "$mode" = reloaded ]; then reload=true; fi
+            ansible-playbook -i /tmp/ci_inventory.ini playbooks/apply.yml \
+              -e ansible_become=true -e fw_force_reload="$reload" -e fw_rollback_seconds=15 \
+              -e '{"fw_host_rules":[{"name":"ci-good-marker","proto":"tcp","ports":[18080],"sources":["mgmt_net"]}]}' \
+              | tee /tmp/ci_apply.log
+            grep -q ":LOAD=$mode" /tmp/ci_apply.log
+            sudo nft list set inet fw_managed blocklist4 | grep -q "198.51.100.10"
+            sudo nft list set inet fw_managed blocklist6 | grep -q "2001:db8::10"
+          done
+
+          # 4. 删表后再纠偏会新建空的临时集合。
           sudo nft delete table inet fw_managed
           ansible-playbook -i /tmp/ci_inventory.ini playbooks/apply.yml \
             -e ansible_become=true \
             -e fw_force_reload=true \
             -e fw_rollback_seconds=15 \
-            -e '{"fw_host_rules":[{"name":"ci-good-marker","proto":"tcp","ports":[18080],"sources":["mgmt_net"]}]}'
+            -e '{"fw_host_rules":[{"name":"ci-good-marker","proto":"tcp","ports":[18080],"sources":["mgmt_net"]}]}' \
+            | tee /tmp/ci_apply.log
+          grep -q ":LOAD=created" /tmp/ci_apply.log
           sudo nft list table inet fw_managed | grep -q "ci-good-marker"
           if sudo nft list set inet fw_managed blocklist4 | grep -q "198.51.100.10"; then
-            echo "ERROR: blocklist4 should be cleared after force reload"
+            echo "ERROR: blocklist4 should be empty in the new table"
             exit 1
           fi
           echo "OK: 纠偏重建表并清空临时封禁集合成功"
@@ -227,6 +243,17 @@ jobs:
             exit 1
           fi
           echo "OK: 场景 B（无备份）定时回滚已删除表和配置文件"
+
+      - name: Verify removal with and without an existing table
+        run: |
+          set -euo pipefail
+          sudo nft add table inet fw_managed
+          for attempt in 1 2; do
+            ansible-playbook -i /tmp/ci_inventory.ini playbooks/remove.yml -e ansible_become=true \
+              | tee /tmp/ci_remove.log
+            grep -q "__FW_REMOVED__:localhost" /tmp/ci_remove.log
+            if sudo nft list table inet fw_managed > /dev/null 2>&1; then exit 1; fi
+          done
 
       - name: Cleanup test firewall artifacts
         if: always()

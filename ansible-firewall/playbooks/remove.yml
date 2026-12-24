@@ -11,9 +11,14 @@
       ansible.builtin.shell: systemctl disable --now fw-managed fw-rollback.timer 2>/dev/null || true
       changed_when: true
 
+    - name: 确认当前规则表，查询失败时不报告撤回成功
+      ansible.builtin.command: nft list tables
+      register: fw_tables
+      changed_when: false
+
     - name: 删除 inet fw_managed 表（若存在）
-      ansible.builtin.shell: nft delete table inet fw_managed 2>/dev/null || true
-      changed_when: true
+      ansible.builtin.command: nft delete table inet fw_managed
+      when: "'table inet fw_managed' in fw_tables.stdout_lines"
 
     - name: 删除持久化规则文件与备份
       ansible.builtin.file:

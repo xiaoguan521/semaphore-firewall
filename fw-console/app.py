@@ -98,6 +98,36 @@ def _assert_env_allowed(user: Dict[str, Any], env_code: str):
         raise HTTPException(status_code=403, detail=f"当前账号无权操作环境 {env_code}")
 
 
+def _authorized_targets(user: Dict[str, Any], target: str) -> Dict[str, Dict[str, Any]]:
+    """Resolve only inventory selectors supported by the console, before launching any job."""
+    allowed = set(user.get("allowed_envs") or [])
+    unrestricted = "*" in allowed
+    hosts = db.list_hosts()
+    if target == "all":
+        if not unrestricted:
+            raise HTTPException(status_code=403, detail="全量操作需要全环境权限，请指定授权范围内的主机或环境")
+        selected = hosts
+    elif target.startswith("env:"):
+        code = target[4:]
+        if not unrestricted and code not in allowed:
+            raise HTTPException(status_code=403, detail="当前账号无权操作该环境")
+        selected = [h for h in hosts if h["env_code"] == code]
+    else:
+        names = {x.strip() for x in target.split(",")}
+        if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", n) for n in names):
+            raise HTTPException(status_code=400, detail="请指定有效的主机清单")
+        selected = [h for h in hosts if h["name"] in names]
+        if len(selected) != len(names):
+            raise HTTPException(status_code=400, detail="目标主机不存在或已改名，请刷新后重试")
+    if not selected:
+        raise HTTPException(status_code=400, detail="没有匹配的目标主机")
+    if not unrestricted and any(h["env_code"] not in allowed for h in selected):
+        raise HTTPException(status_code=403, detail="目标中包含未授权环境的主机")
+    if any(h["name"] == "all" for h in selected):
+        raise HTTPException(status_code=400, detail="主机名 all 与全量操作冲突，请先重命名该主机")
+    return {h["name"]: db.host_endpoint(h) for h in selected}
+
+
 def _assert_policy_envs_allowed(user: Dict[str, Any], policy_data: Dict[str, Any]):
     allowed = user.get("allowed_envs") or ["*"]
     if "*" in allowed:
@@ -297,8 +327,17 @@ def ping():
 
 # --- Offline / On-Demand Mode (安全下线与冷启动恢复) ---
 @app.get("/api/offline/status")
-def api_offline_status(_: Dict[str, Any] = Depends(require_auth)):
-    return db.get_offline_readiness()
+def api_offline_status(user: Dict[str, Any] = Depends(require_auth)):
+    allowed = user.get("allowed_envs") or []
+    sync = runner.compute_sync_status(allowed_envs=allowed)
+    return db.get_offline_readiness(sync["hosts"], restricted="*" not in allowed)
+
+
+@app.get("/api/sync-status")
+def api_sync_status(user: Dict[str, Any] = Depends(require_auth)):
+    sync = runner.compute_sync_status(allowed_envs=user.get("allowed_envs") or [])
+    sync["policies"] = {k: v for k, v in sync["policies"].items() if v["status"] != "out_of_scope"}
+    return sync
 
 
 @app.get("/api/backup/export")
@@ -328,7 +367,8 @@ def login(req: LoginReq, response: Response):
         max_age=7 * 86400,
     )
     db.add_audit_log(u["username"], u["role"], "login", "auth", u["username"], "登录控制台")
-    return {"ok": True, "username": u["username"], "role": u["role"], "display_name": u["display_name"]}
+    return {"ok": True, "username": u["username"], "role": u["role"], "display_name": u["display_name"],
+            "allowed_envs": u["allowed_envs"]}
 
 
 @app.post("/api/auth/logout")
@@ -345,15 +385,42 @@ def me(user: Dict[str, Any] = Depends(require_auth)):
     return user
 
 
+def _change_in_user_scope(cr: Dict[str, Any], user: Dict[str, Any], allowed_host_names: set) -> bool:
+    allowed = user.get("allowed_envs") or ["*"]
+    if "*" in allowed:
+        return True
+    tgt = (cr.get("target") or "all").strip()
+    if tgt == "all":
+        return True
+    if tgt.startswith("env:"):
+        return _env_allowed(user, tgt[4:].strip())
+    names = {x.strip() for x in tgt.split(",") if x.strip()}
+    return bool(names & allowed_host_names)
+
+
 # --- Dashboard & Monitoring ---
 @app.get("/api/dashboard")
-def api_dashboard(_: Dict[str, Any] = Depends(require_auth)):
-    hosts = db.list_hosts(include_secret=False)
-    envs = db.list_environments()
-    policies = db.list_policies()
+def api_dashboard(user: Dict[str, Any] = Depends(require_auth)):
+    allowed_envs = user.get("allowed_envs") or ["*"]
+    is_restricted = "*" not in allowed_envs
+    hosts = [h for h in db.list_hosts(include_secret=False) if _env_allowed(user, h["env_code"])]
+    host_name_set = {h["name"] for h in hosts}
+    envs = [e for e in db.list_environments() if _env_allowed(user, e["code"])]
+    all_policies = db.list_policies()
     analysis = runner.analyze_policies()
-    drops = db.get_drop_stats(hours=24)
-    pending_changes = sum(1 for c in db.list_change_requests(50) if c["status"] == "pending")
+    sync = runner.compute_sync_status(allowed_envs=allowed_envs)
+    sync_sum = sync["summary"]
+    if is_restricted:
+        pol_map = sync["policies"]
+        policies = [p for p in all_policies if pol_map.get(str(p["id"]), {}).get("status", "out_of_scope") != "out_of_scope"]
+        drops = db.get_drop_stats(hours=24, host_names=list(host_name_set))
+    else:
+        policies = all_policies
+        drops = db.get_drop_stats(hours=24)
+    pending_changes = sum(
+        1 for c in db.list_change_requests(50)
+        if c["status"] == "pending" and _change_in_user_scope(c, user, host_name_set)
+    )
 
     health_counts = {"online": 0, "offline": 0, "drift": 0, "unknown": 0}
     for h in hosts:
@@ -369,7 +436,15 @@ def api_dashboard(_: Dict[str, Any] = Depends(require_auth)):
             "online": sum(1 for h in eh if h.get("health_status") == "online"),
             "drift": sum(1 for h in eh if h.get("health_status") == "drift"),
             "offline": sum(1 for h in eh if h.get("health_status") == "offline"),
+            "synced": sum(1 for h in eh if (sync["hosts"].get(h["name"]) or {}).get("sync_status") == "synced"),
+            "pending": sum(1 for h in eh if (sync["hosts"].get(h["name"]) or {}).get("needs_apply")),
         })
+
+    pending_list = [
+        sync["hosts"][h["name"]]
+        for h in hosts
+        if (sync["hosts"].get(h["name"]) or {}).get("needs_apply")
+    ][:30]
 
     return {
         "kpi": {
@@ -377,6 +452,11 @@ def api_dashboard(_: Dict[str, Any] = Depends(require_auth)):
             "online_hosts": health_counts["online"],
             "drift_hosts": health_counts["drift"],
             "offline_hosts": health_counts["offline"],
+            "synced_hosts": sync_sum["synced_hosts"],
+            "pending_hosts": sync_sum["pending_hosts_count"],
+            "never_applied_hosts": sync_sum["never_applied_hosts"],
+            "outdated_hosts": sync_sum["outdated_hosts"],
+            "pending_policies": sync_sum["pending_policies"],
             "total_policies": len(policies),
             "deny_policies": sum(1 for p in policies if p.get("action") == "deny"),
             "conflict_count": analysis["counts"]["conflict"] + analysis["counts"]["duplicate"],
@@ -390,6 +470,8 @@ def api_dashboard(_: Dict[str, Any] = Depends(require_auth)):
         "drops": drops,
         "analysis_counts": analysis["counts"],
         "drift_list": [h for h in hosts if h.get("health_status") in ("drift", "offline")][:20],
+        "sync_summary": sync_sum,
+        "pending_list": pending_list,
     }
 
 
@@ -450,7 +532,17 @@ def api_delete_env(code: str, user: Dict[str, Any] = Depends(require_roles("admi
 # --- Hosts ---
 @app.get("/api/hosts")
 def api_list_hosts(user: Dict[str, Any] = Depends(require_auth)):
+    allowed_envs = user.get("allowed_envs") or ["*"]
     items = [h for h in db.list_hosts(include_secret=False) if _env_allowed(user, h["env_code"])]
+    sync = runner.compute_sync_status(allowed_envs=allowed_envs)
+    host_sync_map = sync["hosts"]
+    for h in items:
+        hs = host_sync_map.get(h["name"]) or {}
+        h["sync_status"] = hs.get("sync_status", "never_applied")
+        h["needs_apply"] = hs.get("needs_apply", True)
+        h["sync_diff_summary"] = hs.get("diff_summary", "")
+        h["sync_diff"] = hs.get("diff") or {}
+        h["desired_rule_count"] = hs.get("desired_rule_count", 0)
     return {"items": items}
 
 
@@ -546,8 +638,20 @@ def api_hosts_import(req: BatchImportReq, user: Dict[str, Any] = Depends(require
 
 # --- Policies, Reorder & Conflict Analysis ---
 @app.get("/api/policies")
-def api_list_policies(_: Dict[str, Any] = Depends(require_auth)):
-    return {"items": db.list_policies()}
+def api_list_policies(user: Dict[str, Any] = Depends(require_auth)):
+    allowed_envs = user.get("allowed_envs") or ["*"]
+    is_restricted = "*" not in allowed_envs
+    items = db.list_policies()
+    sync = runner.compute_sync_status(allowed_envs=allowed_envs)
+    pol_sync_map = sync["policies"]
+    filtered_items = []
+    for p in items:
+        ds = pol_sync_map.get(str(p["id"])) or {}
+        if is_restricted and ds.get("status", "out_of_scope") == "out_of_scope":
+            continue
+        p["deploy_status"] = ds
+        filtered_items.append(p)
+    return {"items": filtered_items, "baseline_ssh": sync["baseline_ssh"], "sync_summary": sync["summary"]}
 
 
 @app.get("/api/policies/analyze")
@@ -597,6 +701,7 @@ def api_delete_policy(policy_id: int, user: Dict[str, Any] = Depends(require_rol
 def api_matrix(user: Dict[str, Any] = Depends(require_auth)):
     plan = runner.compile_firewall_plan()
     allowed_envs = user.get("allowed_envs") or ["*"]
+    sync = runner.compute_sync_status(allowed_envs=allowed_envs)
     if "*" in allowed_envs:
         return {
             "envs": plan["envs"],
@@ -604,6 +709,8 @@ def api_matrix(user: Dict[str, Any] = Depends(require_auth)):
             "matrix_deny": plan["matrix_deny"],
             "default_policy": plan["default_policy"],
             "host_preview": plan["host_preview"],
+            "host_sync": sync["hosts"],
+            "sync_summary": sync["summary"],
             "topology": plan["topology"],
         }
     envs_f = [e for e in plan["envs"] if e["code"] in allowed_envs]
@@ -617,6 +724,8 @@ def api_matrix(user: Dict[str, Any] = Depends(require_auth)):
         "matrix_deny": plan["matrix_deny"],
         "default_policy": plan["default_policy"],
         "host_preview": hp_f,
+        "host_sync": sync["hosts"],
+        "sync_summary": sync["summary"],
         "topology": {"envs": envs_f, "nodes": nodes_f, "edges": edges_f},
     }
 
@@ -676,6 +785,8 @@ def api_list_changes(_: Dict[str, Any] = Depends(require_auth)):
 
 @app.post("/api/changes")
 def api_create_change(req: ChangeReq, user: Dict[str, Any] = Depends(require_roles("admin", "operator"))):
+    req.target = req.target.strip()
+    targets = _authorized_targets(user, req.target)
     snaps = db.list_snapshots(1)
     current_state = db.export_config_state()
     if snaps:
@@ -684,7 +795,7 @@ def api_create_change(req: ChangeReq, user: Dict[str, Any] = Depends(require_rol
     else:
         diff_summary = {"added": db.list_policies(), "removed": [], "modified": [], "zones_changed": [], "envs_changed": [], "default_policy_changed": None}
     # Freeze the exact submitted config state as a snapshot to prevent TOCTOU drift before apply
-    snap_id = db.create_snapshot(f"变更单提交快照：{req.title}", user["username"], summary=f"目标: {req.target}")
+    snap_id = db.create_snapshot(f"变更单提交快照：{req.title}", user["username"], summary=f"目标: {req.target}", targets=targets)
     cid = db.create_change_request(req.title, req.description, req.target, user["username"], diff_summary, snapshot_id=snap_id)
     db.add_audit_log(user["username"], user["role"], "submit_change", "change", str(cid), f"提交变更申请：{req.title}（绑定快照 #{snap_id}）")
     return {"id": cid, "snapshot_id": snap_id}
@@ -695,6 +806,7 @@ def api_approve_change(cr_id: int, req: ReviewReq, user: Dict[str, Any] = Depend
     cr = db.get_change_request(cr_id)
     if not cr or cr["status"] != "pending":
         raise HTTPException(status_code=400, detail="变更单不存在或状态不可审批")
+    _authorized_targets(user, cr["target"])
     if db.get_all_settings().get("forbid_self_approve", "false").lower() == "true" and cr["created_by"] == user["username"]:
         raise HTTPException(status_code=403, detail="已开启「禁止自提自批」，请由另一位管理员复核审批")
     db.update_change_status(cr_id, "approved", user["username"], req.review_note)
@@ -717,10 +829,18 @@ def api_apply_change(cr_id: int, user: Dict[str, Any] = Depends(require_roles("a
     cr = db.get_change_request(cr_id)
     if not cr or cr["status"] != "approved":
         raise HTTPException(status_code=400, detail="请先审批通过后再下发执行")
+    targets = _authorized_targets(user, cr["target"])
+    author = db.get_user_by_username(cr["created_by"])
+    if not author or not author["enabled"] or author["role"] not in ("admin", "operator"):
+        raise HTTPException(status_code=403, detail="提交人已无下发权限，请重新提交变更单")
+    if _authorized_targets(author, cr["target"]) != targets:
+        raise HTTPException(status_code=409, detail="目标主机已变化，请重新提交变更单")
     snap_id = cr.get("snapshot_id")
     if snap_id:
         snap = db.get_snapshot(int(snap_id))
         if snap:
+            if snap["data"].get("targets", targets) != targets:
+                raise HTTPException(status_code=409, detail="目标主机或连接信息已变化，请重新提交变更单")
             approved_fp = db.config_state_fingerprint(snap["data"])
             current_fp = db.config_state_fingerprint(db.export_config_state())
             if approved_fp != current_fp:
@@ -729,7 +849,7 @@ def api_apply_change(cr_id: int, user: Dict[str, Any] = Depends(require_roles("a
                     detail=f"当前配置草稿已相对变更单提交时（快照 #{snap_id}）发生修改！为保证审批一致性，请先回滚至快照 #{snap_id}，或重新提交变更单。",
                 )
     db.create_snapshot(f"变更 #{cr_id} 下发快照：{cr['title']}", user["username"])
-    tid = runner.start_task("apply", target=cr["target"], triggered_by=f"change:{cr_id}")
+    tid = runner.start_task("apply", target=cr["target"], triggered_by=f"change:{cr_id}", expected_targets=targets)
     db.update_change_status(cr_id, "applied", applied_task_id=tid)
     db.add_audit_log(user["username"], user["role"], "apply_change", "change", str(cr_id), f"执行已审批变更 #{cr_id}，任务 #{tid}")
     return {"task_id": tid}
@@ -781,21 +901,8 @@ def api_run_task(req: RunTaskReq, user: Dict[str, Any] = Depends(require_auth)):
         raise HTTPException(status_code=403, detail="当前角色无权执行下发、探测或封禁操作")
     if req.action == "remove" and user["role"] != "admin":
         raise HTTPException(status_code=403, detail="仅管理员可执行一键撤回防火墙规则表操作")
-    # Reject flag-like target values to prevent Ansible option injection
-    clean_target = (req.target or "all").strip()
-    if not clean_target or clean_target.startswith("-"):
-        raise HTTPException(status_code=400, detail="非法的目标参数")
-    req.target = clean_target
-    # Check env-level RBAC permission (supports env:xxx, single host, or comma-separated hosts)
-    all_hosts = db.list_hosts()
-    if req.target.startswith("env:") and not _env_allowed(user, req.target[4:]):
-        raise HTTPException(status_code=403, detail=f"当前账号无权操作环境 {req.target[4:]}")
-    target_names = set()
-    if req.target != "all" and not req.target.startswith("env:"):
-        target_names = {x.strip() for x in req.target.split(",") if x.strip()}
-        for h in all_hosts:
-            if h["name"] in target_names and not _env_allowed(user, h["env_code"]):
-                raise HTTPException(status_code=403, detail=f"当前账号无权操作环境 {h['env_code']} 的主机 {h['name']}")
+    req.target = req.target.strip()
+    targets = _authorized_targets(user, req.target)
     # Production approval gate (admin can directly apply/reconcile without approval)
     settings = db.get_all_settings()
     if (
@@ -806,7 +913,7 @@ def api_run_task(req: RunTaskReq, user: Dict[str, Any] = Depends(require_auth)):
         hits_prod = (
             req.target == "all"
             or req.target == "env:prod"
-            or any(h["name"] in target_names and h["env_code"] == "prod" for h in all_hosts)
+            or any(h["env_code"] == "prod" for h in targets.values())
         )
         if hits_prod:
             raise HTTPException(
@@ -816,7 +923,8 @@ def api_run_task(req: RunTaskReq, user: Dict[str, Any] = Depends(require_auth)):
     try:
         if req.action == "apply":
             db.create_snapshot(f"下发前自动快照（{req.target}）", user["username"])
-        tid = runner.start_task(req.action, target=req.target, params=req.params, triggered_by=user["username"])
+        tid = runner.start_task(req.action, target=req.target, params=req.params, triggered_by=user["username"],
+                                expected_targets=targets, allowed_envs=user.get("allowed_envs") or [])
         db.add_audit_log(user["username"], user["role"], f"run_{req.action}", "task", str(tid), f"触发任务 {req.action} 目标 {req.target}")
         return {"task_id": tid}
     except Exception as exc:

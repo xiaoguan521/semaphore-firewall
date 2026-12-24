@@ -1,6 +1,6 @@
 ---
 # 应急封 IP：Semaphore 模板设两个必填变量 block_ip、block_hours。
-# 元素带超时自动过期。注意：下次 apply 全量重载表会清掉临时封禁，
+# 元素带超时自动过期。重载原表保留临时封禁，重启或删表重建后需核对，
 # 需要长期封的 IP 请写进 group_vars 的规则并走正常下发。
 - name: 应急封禁 IP
   hosts: all

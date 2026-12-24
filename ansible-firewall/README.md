@@ -26,7 +26,7 @@ Semaphore UI（Docker）+ Ansible。规则声明在 Git 里，Semaphore 负责�
    - 全量：playbooks/apply.yml
    - 应急封 IP：playbooks/block-ip.yml，变量 block_ip / block_hours
    - 审计：playbooks/audit.yml
-   - 每日纠偏：定时跑 apply.yml 并设变量 fw_force_reload=true（刷掉表内手动改动，同时清临时封 IP）
+   - 每日纠偏：定时跑 apply.yml 并设变量 fw_force_reload=true，恢复表内规则并保留已有的临时封禁集合。
 
 ## 上线前必做
 
@@ -40,6 +40,6 @@ Semaphore UI（Docker）+ Ansible。规则声明在 Git 里，Semaphore 负责�
 ## 已知边界
 
 - 只管入站；出站默认放行（应急封 IP 是入站封禁）；
-- 临时封 IP 在下次 apply 重载表时会被清掉，长期封禁写进规则；
+- 临时封 IP 到期自动解除。删表重建或主机重启后需重新核对，长期封禁写进规则。
 - IPv6 规则与 IPv4 同表生成，地址簿里写 v6 网段即可；
 - 未在真实机器上验证过，属骨架：首次下发务必灰度 + 保留带外/控制台救援通道。
