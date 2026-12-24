@@ -243,3 +243,82 @@ test('offline policy preview, scoped online collection and report download',
     runPage(t, '(' + checkCommandsAndRemote.toString() + ')().catch(err => { document.body.textContent = err.message; })',
       'commands and online diagnosis passed');
   });
+
+async function checkVerification() {
+  const el = name => document.getElementById('vf-' + name);
+  const wait = () => new Promise(resolve => setTimeout(resolve, 0));
+  const check = (condition, label) => { if (!condition) throw Error(label); };
+  const requests = [];
+  let plan;
+  const totals = { total: 4, allow: 2, deny: 2, pass: 2, fail: 1, unknown: 1, pairs: 4, tcp: 4, udp: 0, ready: 4 };
+  const task = { id: 43, action: 'verify', status: 'success', params: { mode: 'environment' }, created_at: 9999 };
+  window.fetch = async (url, opts) => {
+    const params = JSON.parse(opts.body || '{}');
+    requests.push([url, params]);
+    if (url === '/api/verification/preview') plan = {
+      mode: params.mode, options: params, plan_id: 'a'.repeat(64), counts: totals, ports: [443],
+      environments: { prod: '生产', test: '测试' }, warnings: [], deployment_id: params.mode === 'incremental' ? 42 : null,
+      matrix: [{ src: 'test', dst: 'prod', ...totals }],
+    };
+    const report = {
+      ...plan, task_id: 43, schema: 'fw-verification/v1', finished_at: 10000,
+      hosts: { t1: { ip: '192.0.2.11' }, t2: { ip: '192.0.2.12' }, p1: { ip: '192.0.2.1' }, p2: { ip: '192.0.2.2' } },
+      details: ['pass','pass','fail','unknown'].map((status, i) => ({
+        src: 't' + (1 + Math.floor(i / 2)), dst: 'p' + (1 + i % 2), src_env: 'test', dst_env: 'prod',
+        status, policy_id: 4, policy_name: '<b>example</b>', rule: 'p4-web', proto: 'tcp', port: 443,
+        expected: i > 1 ? 'deny' : 'allow', observed: i === 3 ? 'unconfirmed' : 'allow', evidence: 'evidence',
+      })),
+    };
+    const body = url.endsWith('/preview') ? plan : url.endsWith('/run') ? { task_id: 43 } : url.endsWith('/report') ? report : task;
+    return { ok: true, json: async () => body };
+  };
+  showApp({ role: 'operator', username: 'op', allowed_envs: ['prod', 'test'] });
+  state.envs = [{ code: 'test', name: '测试' }, { code: 'prod', name: '生产' }];
+  state.policies = [{ id: 4, name: 'web', enabled: true }, { id: 5, name: 'off', enabled: false }];
+  navigateToPage('verification');
+  await wait();
+  check(plan.mode === 'incremental' && el('title').textContent.includes('#42'), 'initial preview');
+  policyVerification.forPolicy(4);
+  await wait();
+  check(plan.options.policy_id === 4 && el('policy').options.length === 2, 'selected policy');
+  document.querySelector('#vf-form [value="full"]').click();
+  await wait();
+  check(plan.mode === 'full' && !plan.options.policy_id, 'full');
+  document.querySelector('#vf-form [value="environment"]').click();
+  el('both').click();
+  el('ports').value = '443';
+  el('ports').dispatchEvent(new Event('input'));
+  check(el('run').disabled, 'invalidated preview');
+  el('preview').click();
+  await wait();
+  check(plan.mode === 'environment' && plan.options.src_env === 'test' && plan.options.dst_env === 'prod' &&
+    plan.options.both && plan.options.ports[0] === 443, 'directed selection');
+  check(!requests.some(([url]) => url.endsWith('/run')), 'preview did not run');
+  el('run').click();
+  await wait();
+  check(requests.some(([url, body]) => url.endsWith('/run') && body.plan_id === plan.plan_id), 'frozen plan');
+  check(el('matrix').querySelector('.vf-fail') && el('rows').children.length === 4 && !el('rows').querySelector('b'), 'matrix and escaping');
+  el('matrix').querySelector('.vf-cell').click();
+  check(el('detail-title').textContent === '测试 → 生产', 'matrix drill down');
+  el('summary').querySelector('[data-status=fail]').click();
+  check(el('rows').children.length === 1 && el('rows').textContent.includes('192.0.2.12'), 'failure filter');
+  check(el('csv').href.endsWith('/43/report?format=csv') && el('json').href.endsWith('/43/report'), 'downloads');
+  check(document.querySelector('#tasks-tbody a[download]'), 'history download');
+  el('new').click();
+  await wait();
+  check(plan.mode === 'incremental' && !el('rows').children.length, 'new verification');
+  showLogin();
+  check(!el('json').hasAttribute('href') && !el('matrix').children.length, 'reset on logout');
+  showApp({ role: 'viewer', username: 'reader', allowed_envs: ['prod', 'test'] });
+  navigateToPage('verification');
+  await wait();
+  check(el('run').disabled && !el('run').getClientRects().length, 'viewer read only');
+  policyVerification.view(43);
+  await wait();
+  check(el('csv').getClientRects().length, 'viewer report');
+  document.body.textContent = 'verification passed';
+}
+
+test('verification scope preview, directional matrix, details, reports and roles', { skip: !chrome && 'Chrome not installed' }, t => {
+  runPage(t, '(' + checkVerification.toString() + ')().catch(e => document.body.textContent = e.stack)', 'verification passed');
+});

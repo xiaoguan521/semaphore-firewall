@@ -20,6 +20,7 @@ from jinja2 import Environment, StrictUndefined
 
 import db
 import troubleshoot
+import verification
 
 ANSIBLE_SRC_DIR = Path(os.environ.get("FW_ANSIBLE_DIR", "/app/ansible-firewall"))
 _HOST_LOCKS_GUARD = threading.Lock()
@@ -165,7 +166,7 @@ def render_nft_preview(host, hosts, envs):
 def _build_runtime_dir(
     target: str = "all", plan: Optional[Dict[str, Any]] = None,
     expected_targets: Optional[Dict[str, Any]] = None,
-    *, diagnosis: bool = False,
+    *, diagnosis: bool = False, verifying: bool = False,
 ) -> Path:
     if plan is None:
         plan = compile_firewall_plan()
@@ -179,10 +180,13 @@ def _build_runtime_dir(
         raise ValueError("目标主机清单或连接信息已变化，请刷新后重新执行")
     if any(plan["host_desired_meta"].get(name, {}).get("endpoint") != ep for name, ep in endpoints.items()):
         raise ValueError("编译期间目标主机发生变化，请刷新后重新执行")
-    if diagnosis and (len(hosts) != 1 or hosts[0]["name"] != target
-                      or not re.fullmatch(r"[A-Za-z0-9.:_-]+", hosts[0]["ip"])
-                      or not re.fullmatch(r"[A-Za-z0-9_.@+-]+", hosts[0]["ssh_user"])):
+    if diagnosis and (len(hosts) != 1 or hosts[0]["name"] != target):
         raise ValueError("诊断主机连接信息无效")
+    if (diagnosis or verifying) and any(
+            not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", h["name"])
+            or not re.fullmatch(r"[A-Za-z0-9.:_-]+", h["ip"])
+            or not re.fullmatch(r"[A-Za-z0-9_.@+-]+", h["ssh_user"]) for h in hosts):
+        raise ValueError("主机连接信息无效")
 
     workdir = Path(tempfile.mkdtemp(prefix="fw-run-"))
     os.chmod(workdir, 0o700)
@@ -493,6 +497,7 @@ def _extract_applied_sha(
             hname, sha, plan_sha=meta.get("desired_plan_sha", ""),
             applied_policies=meta.get("applied_snapshot") or {}, task_id=task_id,
             expected_endpoint=meta.get("endpoint"), drift_detail=detail, table_created=load == "created",
+            verification_plan=meta.get("verification_plan"),
         ):
             if stale is not None:
                 stale.append(hname)
@@ -884,4 +889,107 @@ def _execute_task(
         with _PROCS_LOCK:
             _ACTIVE_PROCS.pop(task_id, None)
         if workdir and workdir.exists():
+            shutil.rmtree(workdir, ignore_errors=True)
+
+
+# Verification has its own preview-bound endpoint; never expose it as a free-form task.
+def start_verification(plan, user):
+    preview = plan["preview"]
+    params = dict(mode=preview["mode"], env_codes=list(preview["environments"]),
+                  deployment_id=preview["deployment_id"], plan_id=preview["plan_id"])
+    title = verification.MODES[preview["mode"]] + f" · {preview['counts']['pairs']} 对主机"
+    task_id = db.create_task("verify", title, params, triggered_by=user["username"])
+    threading.Thread(target=_execute_verification, args=(task_id, plan, user["username"]), daemon=True).start()
+    return task_id
+
+
+def _verification_phase(task_id, workdir, phase, data):
+    labels = {"prepare": "在目标机核对监听与日志起点", "connect": "从来源主机新建 TCP 连接",
+              "drops": "核对本次连接的入站拦截证据"}
+    db.append_task_output(task_id, f"{labels[phase]} · {len(data)} 台\n")
+    inputs = workdir / "verification.json"
+    inputs.write_text(json.dumps(dict(fw_verify_phase=phase, fw_verify_data=data)), encoding="utf-8")
+    inputs.chmod(0o600)
+    cmd = ["ansible-playbook", "playbooks/verify.yml", "-f", "3", "-e", "@verification.json"]
+    strict = db.get_all_settings().get("ssh_host_key_checking", "false").lower() == "true"
+    env = dict(os.environ, ANSIBLE_NOCOLOR="1", ANSIBLE_HOST_KEY_CHECKING=str(strict), PYTHONUNBUFFERED="1")
+    with _PROCS_LOCK:
+        if task_id in _STOPPED_TASKS:
+            raise ValueError("手动停止")
+        proc = subprocess.Popen(cmd, cwd=str(workdir), env=env, start_new_session=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        _ACTIVE_PROCS[task_id] = proc
+    try:
+        # Account for serial waves across the three Ansible forks, not only one host.
+        output, _ = proc.communicate(timeout=30 + 95 * ((len(data) + 2) // 3))
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.communicate()
+        raise ValueError("验证阶段超时，请缩小验证范围重试") from None
+    finally:
+        with _PROCS_LOCK:
+            _ACTIVE_PROCS.pop(task_id, None)
+            stopped = task_id in _STOPPED_TASKS
+    if stopped:
+        raise ValueError("手动停止")
+    # Unreachable hosts are missing evidence. Keep useful results from the other hosts.
+    if proc.returncode not in (0, 2, 4):
+        raise ValueError("Ansible 验证任务执行失败，请核对控制台运行环境")
+    results = {}
+    marker = r'(?m)^\s*"msg":\s*"__FW_VERIFY__:([A-Za-z0-9._-]+):([A-Za-z0-9+/=]+)"\s*,?\s*$'
+    for match in re.finditer(marker, output):
+        name, payload = match.groups()
+        if name not in data or len(payload) > 3000000:
+            continue
+        if name in results:
+            results[name] = None
+            continue
+        try:
+            results[name] = json.loads(base64.b64decode(payload, validate=True).decode())
+        except (ValueError, RecursionError):
+            results[name] = None
+    return results
+
+
+def _execute_verification(task_id, plan, username):
+    started = int(time.time())
+    preview = plan["preview"]
+    workdir = None
+
+    def check_scope():
+        with _PROCS_LOCK:
+            if task_id in _STOPPED_TASKS:
+                raise ValueError("手动停止")
+        user = db.get_user_by_username(username)
+        if not user or not user["enabled"] or user["role"] not in ("admin", "operator"):
+            raise ValueError("验证权限已变化")
+        allowed = user["allowed_envs"]
+        if "*" not in allowed and not set(preview["environments"]).issubset(allowed):
+            raise ValueError("环境授权已变化")
+        verification.check_current(plan)
+
+    def run_phase(phase, data):
+        check_scope()
+        return _verification_phase(task_id, workdir, phase, data)
+
+    try:
+        check_scope()
+        involved = {n for r in plan["rows"] if not r["skip"] for n in (r["src"], r["dst"])}
+        if involved:
+            identities = {n: db.host_endpoint(plan["endpoints"][n]) for n in involved}
+            workdir = _build_runtime_dir(target=",".join(sorted(involved)), expected_targets=identities, verifying=True)
+        report = verification.evaluate(plan, run_phase, task_id, started)
+        check_scope()
+        db.finish_verification(task_id, report, plan["endpoints"])
+    except ValueError as exc:
+        db.finish_task(task_id, "failed", str(exc))
+    except Exception:
+        db.finish_task(task_id, "failed", "验证执行失败，请检查主机信息、凭据和 Ansible 运行环境")
+    finally:
+        with _PROCS_LOCK:
+            _STOPPED_TASKS.discard(task_id)
+        if workdir:
             shutil.rmtree(workdir, ignore_errors=True)
