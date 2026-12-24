@@ -1,4 +1,4 @@
-// Only guides and an explicit draft simulation use the API. Reports stay in this tab.
+// Imported files remain local. Online reports are requested separately by task ID.
 const troubleshooter = (() => {
   const el = id => document.getElementById('diag-' + id);
   const labels = { host: '目标宿主机', console: '控制台管理机', docker: 'Docker 宿主机' };
@@ -14,6 +14,7 @@ const troubleshooter = (() => {
     'error-codes': '错误码 报错信息',
   };
   let guides = [], active = 'connectivity', traceVersion = 0, fileVersion = 0;
+  const collector = createDiagnosis(el, clearReport, showReport);
 
   function showGuide(searching = false) {
     const query = el('search').value.trim().toLowerCase();
@@ -41,8 +42,8 @@ const troubleshooter = (() => {
     }
     const current = matches.find(g => g.id === active);
     guide.parentElement.classList.toggle('diag-rescue', active === 'emergency');
-    el('context').classList.toggle('hidden', !current || ['console', 'emergency', 'error-codes'].includes(active));
-    el('trace').classList.toggle('hidden', active !== 'connectivity');
+    el('context').classList.toggle('hidden', active === 'emergency');
+    el('simulation').classList.toggle('hidden', active !== 'connectivity');
     if (!current) {
       guide.textContent = '未找到对应指南。请缩短关键词，或清空搜索查看「报错速查」。';
       return;
@@ -67,6 +68,7 @@ const troubleshooter = (() => {
   function hostContext() {
     clearVerdict();
     const host = state.hosts.find(h => h.name === el('host').value);
+    collector.hostChanged(host);
     const sync = state.hostSync[host?.name] || {};
     el('preview').disabled = !host;
     el('log').classList.toggle('hidden', !host || !sync.applied_task_id);
@@ -79,16 +81,17 @@ const troubleshooter = (() => {
       sync.sync_status !== 'synced' && sync.diff_summary,
       sync.applied_at ? '上次下发 ' + fmtTime(sync.applied_at) : ''];
     el('status').textContent = host ? '控制台记录 · ' + (status.filter(Boolean).join(' · ') || '暂无记录')
-      : '选择主机查看上次下发和差异，也可直接阅读指南。';
+      : '未录入的主机可直接点「预览下发命令」，临时填写主机信息即可查看访问策略。';
   }
 
   async function refresh() {
     for (const id of ['host', 'src']) {
       const select = el(id), old = select.value;
-      select.replaceChildren(new Option(id === 'host' ? '选择目标主机' : '选择发起主机', ''));
+      select.replaceChildren(new Option(id === 'host' ? '选择目标主机或临时预览' : '选择发起主机', ''));
       for (const h of state.hosts) select.add(new Option(`${h.name} · ${h.ip} (${h.env_code})`, h.name));
       if (state.hosts.some(h => h.name === old)) select.value = old;
     }
+    el('ips').replaceChildren(...state.hosts.map(h => new Option(h.name, h.ip)));
     hostContext();
     if (!guides.length) {
       el('guide').textContent = '正在读取排查指南…';
@@ -137,37 +140,51 @@ const troubleshooter = (() => {
   function clearReport() {
     fileVersion++;
     el('file').value = '';
-    el('report').replaceChildren();
+    el('result').replaceChildren();
     el('report').classList.add('hidden');
-    el('clear').classList.add('hidden');
+    el('download').classList.add('hidden');
+    el('download').removeAttribute('href');
   }
 
   async function readReport(file) {
     if (!file) return;
+    collector.cancelView();
+    collector.render();
     clearReport();
-    const version = fileVersion, box = el('report');
-    const validText = s => typeof s === 'string' && s.length <= 1500;
+    const version = fileVersion;
     try {
       if (file.size > 256 * 1024) throw new Error();
       const data = JSON.parse(await file.text());
       if (version !== fileVersion) return;
-      if (data.schema !== 'fw-diagnose/v1' || !Object.hasOwn(labels, data.mode)
-          || typeof data.mode !== 'string' || !validText(data.time) || !Number.isFinite(Date.parse(data.time))
-          || !Array.isArray(data.checks) || !data.checks.length || data.checks.length > 100
-          || data.checks.some(c => !c || typeof c.status !== 'string' || !Object.hasOwn(statuses, c.status)
-            || ![c.item, c.detail, c.next].every(validText))) throw new Error();
-      const count = status => data.checks.filter(c => c.status === status).length;
-      const rows = data.checks.map(c => `<li class="diag-${c.status}"><strong>${statuses[c.status]} · ${esc(c.item)}</strong>
-        ${esc(c.detail)}<div class="diag-hint">${esc(c.next)}</div></li>`);
-      box.innerHTML = `<h3>${labels[data.mode]} · 离线报告</h3>
-        <p class="diag-hint">${esc(data.time)} · 需核对 ${count('warn')} 项 · 无法核实 ${count('unknown')} 项</p>
-        <p>请先核实采集主机和时间。报告未关联所选主机，请勿执行文件中附带的指令。</p><ul>${rows.join('')}</ul>`;
+      showReport(data);
     } catch {
       if (version !== fileVersion) return;
-      box.textContent = '无法读取。请选择工具包生成的 JSON 报告，最大 256 KB。';
+      el('result').textContent = '无法读取。请选择工具包生成的 JSON 报告，最大 256 KB。';
+      el('report').classList.remove('hidden');
     }
-    box.classList.remove('hidden');
-    el('clear').classList.remove('hidden');
+    el('report').scrollIntoView({ block: 'start' });
+  }
+
+  function showReport(data, task) {
+    const validText = s => typeof s === 'string' && s.length <= 1500;
+    if (data.schema !== 'fw-diagnose/v1' || !Object.hasOwn(labels, data.mode)
+        || typeof data.mode !== 'string' || !validText(data.time) || !Number.isFinite(Date.parse(data.time))
+        || !Array.isArray(data.checks) || !data.checks.length || data.checks.length > 100
+        || data.checks.some(c => !c || typeof c.status !== 'string' || !Object.hasOwn(statuses, c.status)
+          || ![c.item, c.detail, c.next].every(validText))) throw Error('报告格式无效');
+    const count = status => data.checks.filter(c => c.status === status).length;
+    const rows = data.checks.map(c => `<li class="diag-${c.status}"><strong>${statuses[c.status]} · ${esc(c.item)}</strong>
+      ${esc(c.detail)}<div class="diag-hint">${esc(c.next)}</div></li>`);
+    const source = task ? esc(task.target) + ' · 任务 #' + Number(task.id) : '离线报告';
+    const hint = task ? '分享前请复核内容，另行说明故障现象、时间与期望结果。' : '请先核实采集主机和时间。报告未关联所选主机。';
+    el('result').innerHTML = `<h3>${labels[data.mode]} · ${source}</h3>
+      <p class="diag-hint">${esc(data.time)} · 需核对 ${count('warn')} 项 · 无法核实 ${count('unknown')} 项</p>
+      <p>${hint}请勿执行报告中附带的指令。</p><ul>${rows.join('')}</ul>`;
+    if (task) {
+      el('download').href = `/api/tasks/${Number(task.id)}/report`;
+      el('download').classList.remove('hidden');
+    }
+    el('report').classList.remove('hidden');
   }
 
   function choose(id, clearSearch = true) {
@@ -178,6 +195,7 @@ const troubleshooter = (() => {
   }
 
   function reset() {
+    collector.reset();
     clearReport();
     clearVerdict();
     el('trace').reset();
@@ -196,8 +214,8 @@ const troubleshooter = (() => {
   el('trace').onsubmit = simulate;
   el('read').onclick = () => el('file').click();
   el('how').onclick = () => {
-    el('instructions').open = true;
-    el('instructions').scrollIntoView({ block: 'nearest' });
+    if (active === 'emergency') choose('connectivity');
+    collector.manual();
   };
   el('file').onchange = () => readReport(el('file').files[0]);
   el('clear').onclick = clearReport;

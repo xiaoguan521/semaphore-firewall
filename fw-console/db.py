@@ -285,6 +285,7 @@ def init_db():
             ("policies", "last_hit_at", "INTEGER"),
             ("drop_logs", "log_hash", "TEXT NOT NULL DEFAULT ''"),
             ("tasks", "summary", "TEXT NOT NULL DEFAULT ''"),
+            ("tasks", "diagnosis_json", "TEXT"),
             ("hosts", "applied_cfg_sha", "TEXT NOT NULL DEFAULT ''"),
             ("hosts", "applied_plan_sha", "TEXT NOT NULL DEFAULT ''"),
             ("hosts", "applied_policies_json", "TEXT NOT NULL DEFAULT '{}'"),
@@ -1415,6 +1416,35 @@ def finish_task(task_id: int, status: str, summary: str = ""):
     now = int(time.time())
     with get_conn() as conn:
         conn.execute("UPDATE tasks SET status=?, summary=?, finished_at=? WHERE id=?", (status, summary[:300], now, task_id))
+
+
+def finish_diagnosis(task_id: int, endpoint: Dict[str, Any], report: Dict[str, Any]) -> bool:
+    """Publish the result atomically only while its original target and task still match."""
+    payload = json.dumps(report, ensure_ascii=False, separators=(",", ":"))
+    if len(payload.encode()) > 256 * 1024:
+        raise ValueError("诊断报告过大")
+    warnings = sum(c["status"] == "warn" for c in report["checks"])
+    unknown = sum(c["status"] == "unknown" for c in report["checks"])
+    summary = f"报告已生成，需核对 {warnings} 项，无法核实 {unknown} 项"
+    with get_conn() as conn:
+        cur = conn.execute(
+            """UPDATE tasks SET status='success', summary=?, output=output || ?, finished_at=?, diagnosis_json=?
+               WHERE id=? AND action='diagnose' AND status='running' AND EXISTS (
+                 SELECT 1 FROM hosts h WHERE h.name=tasks.target AND h.id=? AND h.ip=? AND h.ssh_port=?
+                    AND h.env_code=? AND h.endpoint_version=?)""",
+            (summary, summary + "\n", int(time.time()), payload, task_id, endpoint["id"], endpoint["ip"],
+             endpoint["ssh_port"], endpoint["env_code"], endpoint["endpoint_version"]),
+        )
+        return cur.rowcount == 1
+
+
+def diagnosis_json(task_id: int) -> Optional[str]:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT diagnosis_json FROM tasks WHERE id=? AND action='diagnose' AND status='success'",
+            (task_id,),
+        ).fetchone()
+    return row[0] if row else None
 
 
 def cleanup_stale_running_tasks() -> int:

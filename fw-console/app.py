@@ -278,6 +278,18 @@ class RunTaskReq(BaseModel):
     action: str
     target: str = "all"
     params: Dict[str, Any] = Field(default_factory=dict)
+    host_id: Optional[int] = None
+    endpoint_version: Optional[int] = None
+
+
+class CommandPreviewReq(BaseModel):
+    host_id: Optional[int] = None
+    endpoint_version: Optional[int] = None
+    env_code: str = ""
+    name: str = Field("", max_length=64)
+    ip: str = Field("", max_length=45)
+    ssh_port: int = Field(22, ge=1, le=65535)
+    tags: List[str] = Field(default_factory=list, max_length=64)
 
 
 class SettingsReq(BaseModel):
@@ -678,6 +690,46 @@ def api_analyze_policies(_: Dict[str, Any] = Depends(require_auth)):
     return runner.analyze_policies()
 
 
+@app.post("/api/policies/commands")
+def api_policy_commands(req: CommandPreviewReq, response: Response, user: Dict[str, Any] = Depends(require_auth)):
+    response.headers["Cache-Control"] = "no-store"
+    hosts = db.list_hosts(include_secret=False)
+    envs = db.list_environments()
+    if req.host_id is not None:
+        host = next((h for h in hosts if h["id"] == req.host_id), None)
+        if not host:
+            raise HTTPException(404, "目标主机不存在，请刷新后重试")
+        _assert_env_allowed(user, host["env_code"])
+        if req.endpoint_version is not None and host["endpoint_version"] != req.endpoint_version:
+            raise HTTPException(409, "主机信息已变化，请刷新后重新预览")
+    else:
+        _assert_env_allowed(user, req.env_code)
+        if not any(e["code"] == req.env_code for e in envs):
+            raise HTTPException(400, "请选择有效的授权环境")
+        try:
+            ip = str(ipaddress.ip_address(req.ip.strip()))
+            if "%" in ip:
+                raise ValueError
+        except ValueError:
+            raise HTTPException(400, "请填写该主机的单个 IPv4 或 IPv6 地址") from None
+        name = req.name.strip() or "offline-" + ip.replace(":", "-")
+        if name == "all" or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", name):
+            raise HTTPException(400, "主机名格式无效或使用了保留字")
+        if any(runner._slug(h["name"]) == runner._slug(name) for h in hosts):
+            raise HTTPException(400, "主机名与现有主机重复，请直接选择已录入主机或换一个名称")
+        host = dict(name=name, ip=ip, ssh_port=req.ssh_port, env_code=req.env_code,
+                    tags=[t.strip() for t in req.tags if t.strip()])
+        hosts.append(host)
+    try:
+        preview = runner.render_nft_preview(host, hosts, envs)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    except OSError:
+        raise HTTPException(503, "未找到防火墙模板，请管理员检查控制台镜像") from None
+    return {**preview, "temporary": req.host_id is None,
+            "target": {k: host[k] for k in ("name", "ip", "env_code", "ssh_port", "tags")}}
+
+
 @app.post("/api/policies/reorder")
 def api_reorder_policies(req: ReorderReq, user: Dict[str, Any] = Depends(require_roles("admin", "operator"))):
     if "*" not in (user.get("allowed_envs") or ["*"]):
@@ -916,12 +968,19 @@ def api_my_ip(request: Request, _: Dict[str, Any] = Depends(require_auth)):
 # --- Tasks & Block IP ---
 @app.post("/api/tasks/run")
 def api_run_task(req: RunTaskReq, user: Dict[str, Any] = Depends(require_auth)):
-    if req.action in ("apply", "reconcile", "block_ip", "discover", "check", "audit", "probe_topo") and user["role"] not in ("admin", "operator"):
+    if req.action in ("apply", "reconcile", "block_ip", "discover", "check", "audit", "probe_topo", "diagnose") and user["role"] not in ("admin", "operator"):
         raise HTTPException(status_code=403, detail="当前角色无权执行下发、探测或封禁操作")
     if req.action == "remove" and user["role"] != "admin":
         raise HTTPException(status_code=403, detail="仅管理员可执行一键撤回防火墙规则表操作")
     req.target = req.target.strip()
+    if req.action == "diagnose" and (req.target == "all" or req.target.startswith("env:") or "," in req.target):
+        raise HTTPException(status_code=400, detail="只读诊断每次请选择一台主机")
     targets = _authorized_targets(user, req.target)
+    if req.action == "diagnose":
+        endpoint = targets[req.target]
+        if ((req.host_id is not None and req.host_id != endpoint["id"]) or
+                (req.endpoint_version is not None and req.endpoint_version != endpoint["endpoint_version"])):
+            raise HTTPException(status_code=409, detail="所选主机已变化，请刷新并确认目标后重试")
     # Production approval gate (admin can directly apply/reconcile without approval)
     settings = db.get_all_settings()
     if (
@@ -970,24 +1029,39 @@ def api_clear_discovered_links(user: Dict[str, Any] = Depends(require_roles("adm
     return {"ok": True}
 
 
+def _task_in_scope(task: Dict[str, Any], user: Dict[str, Any]) -> bool:
+    # Bind access to the environment recorded by the server, even after a host moves.
+    return task["action"] != "diagnose" or _env_allowed(user, task["params"].get("env_code", ""))
+
+
 @app.get("/api/tasks")
-def api_list_tasks(limit: int = 50, _: Dict[str, Any] = Depends(require_auth)):
-    return {"items": db.list_tasks(limit=min(limit, 200))}
+def api_list_tasks(limit: int = 50, user: Dict[str, Any] = Depends(require_auth)):
+    return {"items": [t for t in db.list_tasks(limit=min(limit, 200)) if _task_in_scope(t, user)]}
 
 
 @app.get("/api/tasks/{task_id}")
-def api_get_task(task_id: int, _: Dict[str, Any] = Depends(require_auth)):
+def api_get_task(task_id: int, user: Dict[str, Any] = Depends(require_auth)):
     t = db.get_task(task_id)
-    if not t:
+    if not t or not _task_in_scope(t, user):
         raise HTTPException(status_code=404, detail="任务不存在")
     return t
 
 
+@app.get("/api/tasks/{task_id}/report")
+def api_diagnosis_report(task_id: int, user: Dict[str, Any] = Depends(require_auth)):
+    task = api_get_task(task_id, user)
+    report = db.diagnosis_json(task_id)
+    if not report:
+        raise HTTPException(status_code=404, detail="该任务没有可用的诊断报告")
+    filename = f"fw-diagnose-{task['params']['mode']}-{task_id}.json"
+    return Response(content=report, media_type="application/json",
+                    headers={"Content-Disposition": f'attachment; filename="{filename}"',
+                             "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
+
+
 @app.post("/api/tasks/{task_id}/stop")
 def api_stop_task(task_id: int, user: Dict[str, Any] = Depends(require_roles("admin", "operator"))):
-    t = db.get_task(task_id)
-    if not t:
-        raise HTTPException(status_code=404, detail="任务不存在")
+    t = api_get_task(task_id, user)
     ok = runner.stop_task(task_id)
     db.add_audit_log(user["username"], user["role"], "stop_task", "task", str(task_id), f"手动停止任务 #{task_id} ({t['action']} {t['target']})")
     return {"ok": ok}

@@ -17,7 +17,16 @@
 | 不知道被哪条策略拦截 | 例如 `p1-...` 对应 **访问策略** 中的 `ID 1`。`#50` 表示优先级。核对链、动作、来源及复现前后计数。 |
 | 无法登录或控制台已下线 | 用预先保存的工具包，打开 [控制台与迁移](.agents/skills/fw-troubleshoot/references/console.md)。 |
 
-**采集现场证据**。下载离线工具包，解压后进入 `fw-troubleshoot`，保留完整 `scripts` 目录。根据故障选一条，在相应 Linux 主机运行。需要 Bash 和 Python 3.6+，请将示例地址、端口和容器名换成实际值。
+### 在线诊断与报告下载
+
+1. 在 **故障排查** 选择一台已录入主机。按故障位置选择 **防火墙与端口**、**Docker 宿主机** 或 **控制台管理机**。源地址、目标地址和端口只用于筛选，远程执行对象由目标主机决定。
+2. 管理员或运维人员点 **一键诊断**，控制台通过现有 Ansible 通道在授权主机运行内置只读脚本。需要 SSH、提权权限和 Python 3.6+，无需预装工具包。报告可能包含无法核实的项目，先查看原因。
+3. 点 **下载 JSON 报告**，也可从 **任务日志与定时 → 下载报告** 再次下载。报告随任务保留，按执行时的授权环境控制访问，清理历史任务时会一并清理。不会自动发给大模型。
+4. 查看脱敏结果后，将报告与故障现象、复现时间和期望结果一同提供给大模型。例如「请用 `$fw-troubleshoot` 分析这份目标机报告。业务预期允许 TCP 443，14 时 20 分从容器发起的新连接超时。请区分已确认的原因和待补充的证据。」
+
+### 离线采集
+
+SSH 不通或未录入主机时，点击 **手动采集** 查看并复制诊断命令。下载离线工具包，解压后进入 `fw-troubleshoot`，保留完整 `scripts` 目录。根据故障选一条，在相应 Linux 主机运行。需要 Bash 和 Python 3.6+，请将示例地址、端口和容器名换成实际值。
 
 ```bash
 # 目标宿主机，使用该机实际看到的地址和端口
@@ -33,6 +42,17 @@ bash scripts/diagnose-docker.sh --container web --json > docker.json
 没有主机权限时，可将任务号、时间、预期和实际结果、脱敏摘要交给运维。不要发送 `.env`、凭据、Cookie、Webhook、私钥或整份原始日志。修复后再从同一发起端新建连接，验证业务和隔离都符合预期。
 
 涉及容器网络时，可查阅 [Docker 防火墙后端](https://docs.docker.com/engine/network/packet-filtering-firewalls/)、[Live Restore](https://docs.docker.com/engine/daemon/live-restore/)、[Kubernetes Service 端口映射](https://kubernetes.io/docs/concepts/services-networking/service/) 和 [流量策略与代理模式](https://kubernetes.io/docs/reference/networking/virtual-ips/)。
+
+### 查看要下发的访问策略命令
+
+进入 **访问策略 → 预览下发命令**。此功能无需连接主机，也不会触发变更。
+
+- 已录入的主机即使 SSH 离线，也能直接选择并生成预览。从 **服务器管理 → 生效规则** 或单条策略的覆盖详情也能进入。
+- 未录入时选择 **未录入主机 · 临时预览**。选择授权环境，填真实 IP 和 SSH 端口。涉及指定主机和标签的策略还应填写对应名称和标签。只计算这台主机，未保存到清单，其他主机不会自动更新来源地址。
+- 可复制完整配置或下载 `fw_managed.nft`。文件来自当前草稿，包含整台主机的管理基线、入站与转发规则。生成后若草稿变化，请刷新预览。文件中可能有内网地址，请妥善保管。
+- 在对应主机上使用页面的校验命令检查本地文件。实际加载会更改规则。请先核实管理来源、授权和审批、备份及带外恢复手段。手工加载不包含控制台的自动回滚、持久化和状态回写。
+
+**与原有 iptables 共存**。项目模板只刷新 `inet fw_managed` 中的规则，不会清空其他表。已有系统若使用同名表，应先核对其归属。一次放行仍可能被后续链拒绝，任一实际经过的链丢弃数据包就无法继续放行。请用新连接验证 SSH、必要业务和应继续阻断的路径。[Netfilter 手册](https://netfilter.org/projects/nftables/manpage.html) · [Docker 转发规则说明](https://docs.docker.com/engine/network/firewall-nftables/)
 
 ## 第 0 步：先花 1 分钟看懂 4 个词
 

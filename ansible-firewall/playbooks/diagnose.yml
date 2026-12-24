@@ -1,0 +1,20 @@
+---
+# The console stages its bundled collector beside this playbook in a private workdir.
+- name: 单机只读诊断
+  hosts: all
+  gather_facts: false
+  become: true
+  tasks:
+    - name: 在目标机通过标准输入运行内置诊断
+      ansible.builtin.command:
+        argv: "{{ ['python3', '-I', '-B', '-'] + fw_diagnose_args }}"
+        stdin: "{{ lookup('ansible.builtin.file', playbook_dir ~ '/diagnose.py') }}"
+      register: fw_diagnosis
+      changed_when: false
+      failed_when: fw_diagnosis.rc | default(2) not in [0, 1]
+      no_log: true
+      timeout: 80
+
+    - name: 返回结构化报告（退出码 1 表示部分检查不可用）
+      ansible.builtin.debug:
+        msg: "__FW_DIAG_B64__:{{ fw_diagnosis.stdout | b64encode }}"

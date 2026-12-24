@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -15,8 +16,10 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import yaml
+from jinja2 import Environment, StrictUndefined
 
 import db
+import troubleshoot
 
 ANSIBLE_SRC_DIR = Path(os.environ.get("FW_ANSIBLE_DIR", "/app/ansible-firewall"))
 _HOST_LOCKS_GUARD = threading.Lock()
@@ -28,6 +31,7 @@ _PROCS_LOCK = threading.Lock()
 WRITE_LOCKED_ACTIONS = {"apply", "reconcile", "remove"}
 
 ACTION_PLAYBOOK = {
+    "diagnose": "playbooks/diagnose.yml",
     "discover": "playbooks/discover.yml",
     "check": "playbooks/check.yml",
     "apply": "playbooks/apply.yml",
@@ -75,6 +79,7 @@ from engine import (  # noqa: F401
     _to_cidr,
     analyze_policies,
     compile_firewall_plan,
+    compile_host_rules,
     compute_sync_status,
     trace_packet,
 )
@@ -110,9 +115,57 @@ def _resolve_target_host_names(target: str, hosts: List[Dict[str, Any]]) -> Set[
     return {h["name"] for h in hosts if h["name"] in wanted}
 
 
+def _ssh_baseline(port):
+    return {"name": "ssh-from-mgmt", "action": "allow", "proto": "tcp", "ports": [port], "sources": ["mgmt_net"]}
+
+
+def render_nft_preview(host, hosts, envs):
+    """Expand the same inventory, baseline and template as apply, without connecting or saving."""
+    zones, rules, default, log_drops = compile_host_rules(
+        envs, hosts, db.list_zones(), db.list_policies(), db.get_all_settings())
+    selected = rules[host["name"]]
+    all_rules = [_ssh_baseline(host["ssh_port"]), *selected]
+    for rule in all_rules:
+        ports = rule["ports"]
+        if (rule["proto"] not in ("tcp", "udp", "any") or rule["action"] not in ("allow", "deny")
+                or (rule["proto"] == "any" and ports)
+                or not re.fullmatch(r"[A-Za-z0-9_.-]+", rule["name"])
+                or any(not re.fullmatch(r"[1-9][0-9]{0,4}(-[1-9][0-9]{0,4})?", str(p)) for p in ports)
+                or len(_parse_port_ranges(ports)) != len(ports)):
+            raise ValueError("策略名称、协议或端口无效，请先核对访问策略")
+        for zone in rule["sources"]:
+            if zone == "any":
+                continue
+            if not zones.get(zone):
+                raise ValueError("管理网段 mgmt_net 或策略来源为空，请先核对地址簿")
+            for addr in zones[zone]:
+                try:
+                    if not re.fullmatch(r"[0-9a-fA-F:./]+", addr):
+                        raise ValueError
+                    net = ipaddress.ip_network(addr, strict=False)
+                except ValueError:
+                    raise ValueError("策略包含无效来源地址，请核对主机及地址簿") from None
+                if zone == "mgmt_net" and net.prefixlen == 0:
+                    raise ValueError("mgmt_net 禁止使用全网段")
+    role = ANSIBLE_SRC_DIR / "roles" / "firewall"
+    defaults = yaml.safe_load((role / "defaults/main.yml").read_text(encoding="utf-8"))
+    if defaults["fw_table"] != "fw_managed":
+        raise ValueError("规则表名称与控制台预期不符")
+    # Match Ansible's template whitespace and its two regex tests. All data stays inert.
+    jinja = Environment(trim_blocks=True, keep_trailing_newline=True, undefined=StrictUndefined)
+    jinja.tests.update(search=lambda s, pattern: re.search(pattern, s), match=lambda s, pattern: re.match(pattern, s))
+    template = jinja.from_string((role / "templates/fw_managed.nft.j2").read_text(encoding="utf-8"))
+    content = template.render(fw_table=defaults["fw_table"], fw_zones=zones, fw_all_rules=all_rules,
+                              fw_default_policy=default, fw_log_drops=log_drops)
+    return {"content": content, "default_policy": default, "management": zones["mgmt_net"],
+            "policies": [{"id": r["_policy_id"], "name": r["_policy_name"], "rule": r["name"]}
+                         for r in selected if "_policy_id" in r]}
+
+
 def _build_runtime_dir(
     target: str = "all", plan: Optional[Dict[str, Any]] = None,
     expected_targets: Optional[Dict[str, Any]] = None,
+    *, diagnosis: bool = False,
 ) -> Path:
     if plan is None:
         plan = compile_firewall_plan()
@@ -126,6 +179,10 @@ def _build_runtime_dir(
         raise ValueError("目标主机清单或连接信息已变化，请刷新后重新执行")
     if any(plan["host_desired_meta"].get(name, {}).get("endpoint") != ep for name, ep in endpoints.items()):
         raise ValueError("编译期间目标主机发生变化，请刷新后重新执行")
+    if diagnosis and (len(hosts) != 1 or hosts[0]["name"] != target
+                      or not re.fullmatch(r"[A-Za-z0-9.:_-]+", hosts[0]["ip"])
+                      or not re.fullmatch(r"[A-Za-z0-9_.@+-]+", hosts[0]["ssh_user"])):
+        raise ValueError("诊断主机连接信息无效")
 
     workdir = Path(tempfile.mkdtemp(prefix="fw-run-"))
     os.chmod(workdir, 0o700)
@@ -235,9 +292,7 @@ def _build_runtime_dir(
         "fw_rollback_seconds": int(settings.get("fw_rollback_seconds", "180")),
         "fw_log_drops": plan["log_drops"],
         "fw_default_policy": plan["default_policy"],
-        "fw_baseline_rules": [
-            {"name": "ssh-from-mgmt", "action": "allow", "proto": "tcp", "ports": ["{{ fw_ssh_port | default(22) }}"], "sources": ["mgmt_net"]}
-        ],
+        "fw_baseline_rules": [_ssh_baseline("{{ fw_ssh_port | default(22) }}")],
     }
     (gv_dir / "all.yml").write_text(yaml.safe_dump(all_vars, allow_unicode=True, sort_keys=False), encoding="utf-8")
     return workdir
@@ -502,7 +557,16 @@ def start_task(
         if bip and _ip_in_cidrs(bip, mgmt_cidrs):
             raise ValueError(f"禁止封禁管理入口网段 (mgmt_net) 内的 IP（{bip}），避免锁死 SSH！")
 
-    task_id = db.create_task(action, target, params, triggered_by=triggered_by)
+    stored_params = params
+    if action == "diagnose":
+        if (not expected_targets or list(expected_targets) != [target] or target == "all"
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", target)):
+            raise ValueError("须指定一台已授权的诊断主机")
+        args = troubleshoot.diagnostic_args(params)
+        # Filters may include private IPs and container names. Keep them out of task history.
+        stored_params = {"mode": args[0], "env_code": expected_targets[target]["env_code"]}
+
+    task_id = db.create_task(action, target, stored_params, triggered_by=triggered_by)
 
     if action == "block_ip":
         db.add_block_history(
@@ -566,6 +630,65 @@ def _append_limit_args(cmd: List[str], target: str, workdir: Path) -> None:
     cmd.extend(["--limit", target])
 
 
+def _run_diagnosis(task_id: int, workdir: Path, cmd: List[str], env: Dict[str, str],
+                   params: Dict[str, Any], endpoint: Dict[str, Any]):
+    """Keep the raw Ansible stream and private filters out of logs and alerts."""
+    args = troubleshoot.diagnostic_args(params)
+    (workdir / "playbooks" / "diagnose.py").write_bytes(troubleshoot.read_asset("scripts/diagnose.py"))
+    options = workdir / "diagnose.json"
+    options.write_text(json.dumps({"fw_diagnose_args": args}), encoding="utf-8")
+    options.chmod(0o600)
+    cmd.extend(["-e", "@diagnose.json"])
+    env["ANSIBLE_NOCOLOR"] = "1"
+    db.append_task_output(task_id, "正在通过 Ansible 执行内置只读采集，结果将单独保存。\n")
+    with _PROCS_LOCK:
+        if task_id in _STOPPED_TASKS:
+            _STOPPED_TASKS.discard(task_id)
+            return
+        proc = subprocess.Popen(cmd, cwd=str(workdir), env=env, start_new_session=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        _ACTIVE_PROCS[task_id] = proc
+    try:
+        output, _ = proc.communicate(timeout=100)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.communicate()
+        db.finish_task(task_id, "failed", "诊断超时，请检查 SSH 或改用现场命令")
+        return
+
+    with _PROCS_LOCK:
+        _ACTIVE_PROCS.pop(task_id, None)
+        stopped = task_id in _STOPPED_TASKS
+        _STOPPED_TASKS.discard(task_id)
+    if stopped:
+        db.finish_task(task_id, "failed", "手动停止")
+        return
+    if proc.returncode:
+        if "UNREACHABLE!" in output or "unreachable=1" in output:
+            reason = "SSH 无法连接，请核对管理通道和认证"
+        else:
+            reason = "采集失败，请检查 SSH、提权权限和目标机 Python 3.6+"
+        db.finish_task(task_id, "failed", reason + "，也可复制现场命令")
+        return
+    try:
+        report = troubleshoot.parse_report(output, args[0])
+    except (ValueError, RecursionError):
+        db.finish_task(task_id, "failed", "未收到有效的诊断报告，请核对运行环境或改用现场命令")
+        return
+    # Share enough context for troubleshooting without exporting host or container identifiers.
+    report["filters"] = {key: params[key] for key in ("proto", "port", "minutes") if key in params}
+    for key in ("src", "dst", "container"):
+        if key in params:
+            report["filters"][key + "_filtered"] = True
+    if not db.finish_diagnosis(task_id, endpoint, report):
+        task = db.get_task(task_id)
+        if task and task["status"] == "running":
+            db.finish_task(task_id, "failed", "目标主机身份已变化，已丢弃旧报告，请刷新后重试")
+
+
 def _execute_task(
     task_id: int, action: str, target: str, params: Dict[str, Any],
     expected_targets: Optional[Dict[str, Any]] = None, allowed_envs: Optional[List[str]] = None,
@@ -607,7 +730,8 @@ def _execute_task(
             )
 
             plan = compile_firewall_plan()
-            workdir = _build_runtime_dir(target=target, plan=plan, expected_targets=expected_targets)
+            workdir = _build_runtime_dir(target=target, plan=plan, expected_targets=expected_targets,
+                                         diagnosis=action == "diagnose")
             cmd = ["ansible-playbook", ACTION_PLAYBOOK[action]]
             if action in ("probe_topo", "discover", "check", "audit", "block_ip"):
                 cmd.extend(["-f", "10"])
@@ -660,6 +784,14 @@ def _execute_task(
             if extra_vars:
                 cmd.extend(["-e", json.dumps(extra_vars, ensure_ascii=False)])
 
+            strict_hk = db.get_all_settings().get("ssh_host_key_checking", "false").lower() == "true"
+            env = os.environ.copy()
+            env["ANSIBLE_HOST_KEY_CHECKING"] = "True" if strict_hk else "False"
+            env["PYTHONUNBUFFERED"] = "1"
+            if action == "diagnose":
+                _run_diagnosis(task_id, workdir, cmd, env, params, expected_targets[target])
+                return
+
             header = f">>> 执行任务 #{task_id} [{action}] 目标: {target}\n>>> 命令: {' '.join(cmd)}\n"
             if auto_force_reload:
                 preview = ", ".join(drifted_targets[:5]) + (" 等" if len(drifted_targets) > 5 else "")
@@ -668,10 +800,6 @@ def _execute_task(
             db.append_task_output(task_id, header)
             full_output.append(header)
 
-            strict_hk = db.get_all_settings().get("ssh_host_key_checking", "false").lower() == "true"
-            env = os.environ.copy()
-            env["ANSIBLE_HOST_KEY_CHECKING"] = "True" if strict_hk else "False"
-            env["PYTHONUNBUFFERED"] = "1"
             proc = subprocess.Popen(
                 cmd, cwd=str(workdir), env=env,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -747,6 +875,9 @@ def _execute_task(
                 if db.get_all_settings().get("alert_enabled") == "true":
                     send_webhook_alert(f"任务 #{task_id} 执行失败", f"动作: {action}, 目标: {target}, 原因: {summary}")
     except Exception as exc:
+        if action == "diagnose":
+            db.finish_task(task_id, "failed", "诊断未完成，请核对主机信息、凭据和采集环境，或使用现场命令")
+            return
         db.append_task_output(task_id, f"\n[系统异常] {exc}\n")
         db.finish_task(task_id, "failed", f"系统异常: {exc}")
     finally:

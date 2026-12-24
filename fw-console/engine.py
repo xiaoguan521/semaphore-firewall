@@ -127,23 +127,11 @@ def _match_hosts_fn(hosts: List[Dict[str, Any]]):
     return match_hosts
 
 
-def compile_firewall_plan() -> Dict[str, Any]:
-    cache_key = _db_cache_key()
-    with _CACHE_LOCK:
-        cached = _PLAN_CACHE.get(cache_key)
-    if cached is not None:
-        return copy.deepcopy(cached)
-
-    envs = db.list_environments()
-    hosts = db.list_hosts(include_secret=False)
-    zones = db.list_zones()
-    policies = db.list_policies()  # already ordered by priority ASC, id ASC
-    settings = db.get_all_settings()
-
+def compile_host_rules(envs, hosts, zones, policies, settings):
+    """Pure rule expansion shared by real inventory and temporary, unsaved hosts."""
     env_map = {e["code"]: e for e in envs}
     host_map = {h["name"]: h for h in hosts}
     match_hosts = _match_hosts_fn(hosts)
-
     fw_zones: Dict[str, List[str]] = {}
     for z in zones:
         fw_zones[z["name"]] = list(z["cidrs"])
@@ -283,6 +271,27 @@ def compile_firewall_plan() -> Dict[str, Any]:
                         "sources": [ez],
                         "_desc": f"同环境({env_obj['name']})内默认互通",
                     })
+
+    return fw_zones, per_host_rules, default_policy, log_drops
+
+
+def compile_firewall_plan() -> Dict[str, Any]:
+    cache_key = _db_cache_key()
+    with _CACHE_LOCK:
+        cached = _PLAN_CACHE.get(cache_key)
+    if cached is not None:
+        return copy.deepcopy(cached)
+
+    envs = db.list_environments()
+    hosts = db.list_hosts(include_secret=False)
+    zones = db.list_zones()
+    policies = db.list_policies()  # already ordered by priority ASC, id ASC
+    settings = db.get_all_settings()
+
+    fw_zones, per_host_rules, default_policy, log_drops = compile_host_rules(envs, hosts, zones, policies, settings)
+    env_map = {e["code"]: e for e in envs}
+    host_map = {h["name"]: h for h in hosts}
+    match_hosts = _match_hosts_fn(hosts)
 
     # Environment isolation matrix (supports both accept and drop default policy modes)
     env_codes = [e["code"] for e in envs]

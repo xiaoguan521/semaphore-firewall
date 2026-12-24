@@ -64,3 +64,57 @@
   #diag-list button { padding: 6px; }
   .diag-host-row select, .diag-flow label:first-child { flex-basis: 100%; }
 }
+
+/* Online diagnostics and the local nftables preview */
+#diag-collect, #diag-instructions {
+  margin-top: 14px;
+  border-top: 1px solid var(--border);
+  padding-top: 14px;
+}
+.diag-filters {
+  display: grid;
+  grid-template-columns: minmax(100px, 1.5fr) minmax(100px, 1.5fr) 85px 96px 96px;
+  gap: 10px;
+  margin-top: 12px;
+}
+.diag-filters label { min-width: 0; color: #475569; font-size: 12px; }
+.diag-filters input, .diag-filters select { margin-top: 5px; height: 36px; }
+#diag-container-fields { grid-template-columns: minmax(0, 1fr) 165px; }
+#diag-access { margin-bottom: 0; }
+#diag-progress { margin: 10px 0 0; }
+.diag-command {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin: 10px 0;
+}
+.diag-command code { flex: 1 1 220px; overflow-wrap: anywhere; background: #eef3fa; color: #143c77; padding: 10px; border-radius: 5px; }
+#diag-report { scroll-margin-top: 16px; }
+.diag-report-actions { float: right; display: flex; gap: 6px; margin: 0 0 8px 10px; }
+#diag-simulation summary, #commands-modal summary { font-weight: 600; cursor: pointer; }
+#commands-modal .modal-dialog { width: 930px; }
+#commands-form { margin: 16px 0 0; }
+#commands-temp { padding: 0; min-width: 0; border: none; grid-template-columns: 1fr 1.3fr 95px 1.2fr 1.2fr; }
+#commands-summary, #commands-policies { overflow-wrap: anywhere; }
+#commands-summary { margin-top: 16px; }
+#commands-result strong { margin-right: auto; }
+#commands-code {
+  font: 13px/1.65 ui-monospace, monospace;
+  background: #0f172a;
+  color: #e2e8f0;
+  padding: 14px;
+  border-radius: 8px;
+  white-space: pre;
+  overflow: auto;
+  max-height: 38vh;
+}
+#commands-modal summary { margin-top: 14px; }
+#commands-modal .alert-warn { line-height: 1.65; }
+@media (max-width: 1210px) {
+  #diag-host-fields { grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); }
+}
+@media (max-width: 800px) {
+  #commands-temp, #diag-host-fields, #diag-container-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .diag-report-actions { float: none; margin-left: 0; }
+}

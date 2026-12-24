@@ -35,6 +35,7 @@ const state = {
 };
 
 const ACTION_LABELS = {
+  diagnose: '只读诊断',
   discover: '🔍 摸底探测', check: '📋 检查预览(diff)', apply: '🚀 下发规则',
   audit: '🔎 规则审计', block_ip: '🚫 应急封 IP', reconcile: '🔄 纠偏重载',
   probe_topo: '📡 自探测互通', remove: '↩️ 撤回规则表',
@@ -127,6 +128,7 @@ function escJs(str) {
 
 function showLogin() {
   state.user = null;
+  if (typeof policyCommands !== 'undefined') policyCommands.close();
   if (typeof troubleshooter !== 'undefined') troubleshooter.reset();
   document.body.classList.add('role-readonly', 'role-nonadmin');
   document.querySelectorAll('.modal').forEach((el) => el.classList.add('hidden'));
@@ -584,6 +586,10 @@ function renderHosts() {
 }
 
 function openHostPreview(hostName) {
+  document.getElementById('preview-commands').onclick = () => {
+    closeModal('preview-modal');
+    policyCommands.open(hostName);
+  };
   document.getElementById('preview-title').textContent = `主机「${hostName}」入站规则预览（当前草稿）`;
   const rules = state.hostPreview[hostName] || [];
   const hsync = state.hostSync[hostName] || {};
@@ -1038,6 +1044,7 @@ function openPolicyDeployModal(policyId) {
           <td>${timeTxt}</td>
           <td>
             <div class="ops-cell">
+              <button class="btn btn-default btn-xs" onclick="closeModal('policy-deploy-modal'); policyCommands.open('${escJs(h.name)}', ${Number(p.id)})">下发命令</button>
               <button class="btn btn-default btn-xs write-action" onclick="runTask('check', '${escJs(h.name)}')">检查</button>
               <button class="btn ${h.status === 'synced' ? 'btn-default' : 'btn-danger'} btn-xs write-action" onclick="closeModal('policy-deploy-modal'); confirmApply('${escJs(h.name)}')">${h.status === 'synced' ? '重推' : '下发'}</button>
             </div>
@@ -1524,13 +1531,19 @@ function renderTasksPage() {
   if (aiEn) aiEn.checked = state.settings.audit_interval_enabled === 'true';
   const aiMin = document.getElementById('audit-int-min');
   if (aiMin) aiMin.value = state.settings.audit_interval_minutes || 15;
+  renderTaskRows();
+}
+
+function renderTaskRows() {
   const tbody = document.getElementById('tasks-tbody');
   const empty = document.getElementById('tasks-empty');
   if (!state.tasks.length) { tbody.innerHTML = ''; empty.classList.remove('hidden'); return; }
   empty.classList.add('hidden');
   tbody.innerHTML = state.tasks.map((t) => {
     const stopBtn = t.status === 'running' ? `<button class="btn btn-danger btn-xs write-action" onclick="stopTask(${t.id})">停止</button>` : '';
-    return `<tr><td>#${t.id}</td><td>${ACTION_LABELS[t.action] || esc(t.action)}</td><td>${esc(t.target)}</td><td>${esc(t.triggered_by)}</td><td><span class="badge badge-${t.status}">${STATUS_LABELS[t.status] || t.status}</span></td><td><span class="muted">${esc(t.summary || '-')}</span></td><td>${fmtTime(t.created_at)}</td><td>${t.finished_at ? Math.max(1, t.finished_at - t.created_at) + 's' : '运行中'}</td><td><div class="ops-cell">${stopBtn}<button class="btn btn-default btn-xs" onclick="openLogDrawer(${t.id})">查看日志</button></div></td></tr>`;
+    const report = t.action === 'diagnose' && t.status === 'success'
+      ? `<a class="btn btn-default btn-xs" href="/api/tasks/${Number(t.id)}/report" download>下载报告</a>` : '';
+    return `<tr><td>#${t.id}</td><td>${ACTION_LABELS[t.action] || esc(t.action)}</td><td>${esc(t.target)}</td><td>${esc(t.triggered_by)}</td><td><span class="badge badge-${t.status}">${STATUS_LABELS[t.status] || t.status}</span></td><td><span class="muted">${esc(t.summary || '-')}</span></td><td>${fmtTime(t.created_at)}</td><td>${t.finished_at ? Math.max(1, t.finished_at - t.created_at) + 's' : '运行中'}</td><td><div class="ops-cell">${stopBtn}${report}<button class="btn btn-default btn-xs" onclick="openLogDrawer(${t.id})">查看日志</button></div></td></tr>`;
   }).join('');
 }
 
