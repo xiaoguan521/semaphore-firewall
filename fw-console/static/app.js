@@ -545,7 +545,7 @@ function renderHosts() {
             <button class="btn btn-danger btn-xs write-action" onclick="confirmApply('${escJs(h.name)}')">下发</button>
             <button class="btn btn-default btn-xs admin-only" onclick="confirmRemove('${escJs(h.name)}')">撤回</button>
             <button class="btn btn-default btn-xs write-action" onclick="openHostModal(${h.id})">编辑</button>
-            <button class="btn btn-default btn-xs write-action" onclick="deleteHost(${h.id}, '${escJs(h.name)}')">删除</button>
+            <button class="btn btn-default btn-xs admin-only" onclick="deleteHost(${h.id}, '${escJs(h.name)}')">删除</button>
           </div>
         </td>
       </tr>
@@ -685,7 +685,7 @@ function renderEnvs() {
       <div class="zone-card" style="border-left: 4px solid ${esc(e.color)}">
         <div class="zone-head">
           <div><div class="zone-title">${esc(e.name)} <span class="zone-code">(${esc(e.code)})</span></div><div class="muted" style="margin-top:4px;">${e.host_count} 台 · ${intra}</div></div>
-          <div class="ops-cell"><button class="btn btn-default btn-xs" onclick="openEnvModal('${escJs(e.code)}')">编辑</button><button class="btn btn-default btn-xs" onclick="deleteEnv('${escJs(e.code)}')">删除</button></div>
+          <div class="ops-cell"><button class="btn btn-default btn-xs write-action" onclick="openEnvModal('${escJs(e.code)}')">编辑</button><button class="btn btn-default btn-xs admin-only" onclick="deleteEnv('${escJs(e.code)}')">删除</button></div>
         </div>
         ${e.description ? `<div class="zone-desc">${esc(e.description)}</div>` : ''}
         <div class="cidr-list">${cidrs}</div>
@@ -1434,7 +1434,7 @@ function renderZones() {
     <div class="zone-card ${z.name === 'mgmt_net' ? 'zone-mgmt' : ''}">
       <div class="zone-head">
         <div><div class="zone-title">${esc(z.label)}</div><div class="zone-code">${esc(z.name)}</div></div>
-        <div class="ops-cell"><button class="btn btn-default btn-xs" onclick="openZoneModal('${escJs(z.name)}')">编辑</button>${z.name === 'mgmt_net' ? '' : `<button class="btn btn-default btn-xs" onclick="deleteZone('${escJs(z.name)}')">删除</button>`}</div>
+        <div class="ops-cell"><button class="btn btn-default btn-xs write-action" onclick="openZoneModal('${escJs(z.name)}')">编辑</button>${z.name === 'mgmt_net' ? '' : `<button class="btn btn-default btn-xs admin-only" onclick="deleteZone('${escJs(z.name)}')">删除</button>`}</div>
       </div>
       ${z.description ? `<div class="zone-desc">${esc(z.description)}</div>` : ''}
       <div class="cidr-list">${(z.cidrs || []).map((c) => `<span class="cidr-pill">${esc(c)}</span>`).join('')}</div>
