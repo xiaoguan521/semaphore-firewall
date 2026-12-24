@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 
 import db
 import runner
+import troubleshoot
 
 APP_DIR = Path(__file__).parent
 STATIC_DIR = APP_DIR / "static"
@@ -323,6 +324,24 @@ class UserUpdateReq(BaseModel):
 @app.get("/api/ping")
 def ping():
     return {"ok": True}
+
+
+@app.get("/api/troubleshoot/guides")
+def api_troubleshoot_guides(_: Dict[str, Any] = Depends(require_auth)):
+    try:
+        return {"items": troubleshoot.guides()}
+    except (OSError, ValueError):
+        raise HTTPException(503, "排查指南不完整，请管理员核对镜像版本") from None
+
+
+@app.get("/api/troubleshoot/bundle")
+def api_troubleshoot_bundle(_: Dict[str, Any] = Depends(require_auth)):
+    try:
+        content = troubleshoot.bundle()
+    except OSError:
+        raise HTTPException(503, "离线工具包不完整，请管理员核对镜像版本") from None
+    return Response(content=content, media_type="application/zip",
+                    headers={"Content-Disposition": 'attachment; filename="fw-troubleshoot.zip"'})
 
 
 # --- Offline / On-Demand Mode (安全下线与冷启动恢复) ---
